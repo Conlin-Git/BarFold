@@ -13,6 +13,16 @@ struct Interaction {
   static let normalLeaveDelay: TimeInterval = 0.2
   static let stripFade: TimeInterval = 0.15
 
+  // AppKit status windows and screen frames both use global screen coordinates.
+  static func entryVisible(_ frame: CGRect, on screens: [CGRect]) -> Bool? {
+    guard !screens.isEmpty, !frame.isEmpty, frame.midX.isFinite, frame.maxY.isFinite else {
+      return nil
+    }
+    return screens.contains {
+      $0.minX <= frame.midX && frame.midX < $0.maxX && abs($0.maxY - frame.maxY) < 100
+    }
+  }
+
   static func stripOpacity(elapsed: TimeInterval) -> CGFloat {
     min(1, max(0, 1 - elapsed / stripFade))
   }

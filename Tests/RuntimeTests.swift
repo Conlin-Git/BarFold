@@ -85,6 +85,22 @@ import SwiftUI
     model.testEntry()
     precondition(model.state == .closed && model.persistent)
     print("PASS · 首次预览等候识别，隐藏预览保留锁定偏好")
+    for sample in [false, nil, false, true, false] {
+      model.observeEntryVisibility(sample)
+      precondition(!model.entryObstructed && model.state == .closed)
+    }
+    model.observeEntryVisibility(false)
+    precondition(model.entryObstructed && model.state == .expanded && !model.message.isEmpty)
+    model.performToolbarAction(.toggleAll)
+    model.collapse()
+    precondition(!model.foldAfterScan && model.state == .expanded)
+    model.observeEntryVisibility(nil)
+    precondition(model.entryObstructed)
+    model.observeEntryVisibility(true)
+    precondition(!model.entryObstructed && model.message.isEmpty && !model.foldAfterScan)
+    precondition(model.state == .expanded && model.rescanJob != nil)
+    model.expand()
+    print("PASS · 瞬时变化不触发保护，连续不可见时展开，位置恢复后重查布局")
   }
 
   private struct WeakView {

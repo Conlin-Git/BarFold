@@ -5,6 +5,17 @@ let a = CGRect(x: 200, y: 0, width: 16, height: 24)
 let b = CGRect(x: 340, y: 0, width: 16, height: 24)
 let c = CGRect(x: 385, y: 0, width: 24, height: 24)
 let bounds = Boundaries(a: a, b: b, entry: c)
+let displays = [
+  CGRect(x: 0, y: 0, width: 1728, height: 1117),
+  CGRect(x: -1920, y: -180, width: 1920, height: 1080),
+]
+precondition(Interaction.entryVisible(c.offsetBy(dx: 0, dy: 1093), on: displays) == true)
+precondition(Interaction.entryVisible(c.offsetBy(dx: -1000, dy: 876), on: displays) == true)
+precondition(Interaction.entryVisible(c.offsetBy(dx: -1000, dy: 1093), on: displays) == false)
+precondition(Interaction.entryVisible(c.offsetBy(dx: -4000, dy: 1093), on: displays) == false)
+precondition(Interaction.entryVisible(.zero, on: displays) == nil)
+precondition(Interaction.entryVisible(c, on: []) == nil)
+print("PASS · 入口可见性覆盖主屏、错位副屏、屏幕外与暂缺位置")
 precondition(bounds.valid)
 precondition(bounds.matches(bounds))
 precondition(!bounds.matches(Boundaries(a: a, b: b, entry: c.offsetBy(dx: 5, dy: 0))))

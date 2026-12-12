@@ -41,7 +41,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published var busy = false
   private(set) var layoutReady = false
   @Published var moving = false
-  var positionTimer: Timer?
+  private var positionTimer: Timer?
+  private var missedEntry = false
   let updates = UpdateService()
   let supported = ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26
   let defaults = UserDefaults.standard
@@ -172,10 +173,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       [weak self] _ in
       MainActor.assumeIsolated { self?.tick() }
     }
-    positionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.checkEntryPosition() }
+    if supported {
+      positionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.checkEntryPosition() }
+      }
+      positionTimer?.tolerance = 0.35
     }
-    positionTimer?.tolerance = 0.35
     schedulePointerCheck()
     let first = !defaults.bool(forKey: "welcomed")
     if first || defaults.bool(forKey: "pending") || !message.isEmpty {
@@ -450,6 +453,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   func pause() {
     guard supported, !moving else { return }
+    missedEntry = false
     expand()
     state = state == .paused && supported ? .expanded : .paused
     defaults.set(state == .paused, forKey: "paused")
@@ -615,6 +619,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     verifyEntry()
   }
   func verifyEntry() {
+    missedEntry = false
     let ticket = serial
     verifyJob?.cancel()
     verifyJob = Task {
@@ -623,14 +628,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         guard !Task.isCancelled, serial == ticket, let f = entry.button?.window?.frame else {
           return
         }
-        let screen = NSScreen.screens.first {
-          $0.frame.minX <= f.midX && $0.frame.maxX > f.midX && abs($0.frame.maxY - f.maxY) < 100
-        }
+        let visible = Interaction.entryVisible(f, on: NSScreen.screens.map(\.frame))
         if !items.isEmpty {
           let summary = "已识别 \(items.count) 个图标 · \(images.count) 个快照"
           if metrics != summary { metrics = summary }
         }
-        if screen != nil || !NSMenu.menuBarVisible() {
+        if visible != false || !NSMenu.menuBarVisible() {
           if persistent && state == .closed { reveal(hover: true) }
           return
         }
@@ -641,11 +644,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         }
       }
       guard serial == ticket else { return }
-      expand()
-      message = positionNote
+      setEntryObstructed(true)
     }
   }
   @objc private func clear() {
+    missedEntry = false
     expand()
     expandedBounds = nil
     layoutReady = false
@@ -687,20 +690,30 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
   }
   // Only our own status window is relevant. A hidden menu bar is not a lost entry.
-  func checkEntryPosition() {
+  private func checkEntryPosition() {
     guard supported, state != .paused, !moving, !busy, state != .interacting,
-      NSMenu.menuBarVisible(), let frame = entry?.button?.window?.frame, !frame.isEmpty
-    else { return }
-    let visible = NSScreen.screens.contains {
-      $0.frame.minX <= frame.midX && $0.frame.maxX > frame.midX && abs($0.frame.maxY - frame.maxY) < 100
+      ProcessInfo.processInfo.systemUptime >= markerSettlesAt,
+      NSMenu.menuBarVisible(), let frame = entry?.button?.window?.frame
+    else {
+      missedEntry = false
+      return
     }
-    guard visible == entryObstructed else { return }
-    entryObstructed = !visible
+    observeEntryVisibility(Interaction.entryVisible(frame, on: NSScreen.screens.map(\.frame)))
+  }
+  func observeEntryVisibility(_ visible: Bool?) {
+    let missedTwice = missedEntry && visible == false
+    missedEntry = visible == false
+    if visible == true || missedTwice { setEntryObstructed(missedTwice) }
+  }
+  private func setEntryObstructed(_ obstructed: Bool) {
+    guard obstructed != entryObstructed else { return }
+    entryObstructed = obstructed
     syncShortcuts()
     if entryObstructed {
       expand()
       message = positionNote
     } else {
+      // Leave the bar expanded to avoid repeated fold/unfold cycles on a crowded display.
       if message == positionNote { message = "" }
       rescanSoon(close: false)
     }
