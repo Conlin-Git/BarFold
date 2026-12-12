@@ -1,6 +1,9 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import os
+
+let trace = Logger(subsystem: "com.conlin.BarFold", category: "state")
 
 #if !BARFOLD_TESTING
 @main @MainActor struct BarFold {
@@ -20,6 +23,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published var state = State.expanded {
     didSet {
       guard oldValue != state else { return }
+      trace.notice("state \(String(describing: oldValue), privacy: .public) -> \(String(describing: self.state), privacy: .public)")
       schedulePointerCheck()
       if state == .closed && (oldValue == .interacting || oldValue == .expanded)
         && !pendingApps.isEmpty { refreshMembership() }
@@ -71,13 +75,14 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var lastStripAnchor: CGPoint?
   var closeWhenFinished = false
   var foldedBeforeSleep = false
-  // The lock screen hides our status windows but still posts display and
-  // Space changes. A scan there fails and drops the fold, so wait for unlock.
-  var screenLocked = false
-  var sessionLocked: () -> Bool = {
-    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool
-      ?? false
-  }
+  // The lock screen hides our status windows but still posts display, Space
+  // and sleep changes. Leave the bar alone until unlock, then re-fold once the
+  // menu bar is back; a scan behind the lock screen fails and drops the fold.
+  private(set) var screenLocked = false
+  private var foldedBeforeLock = false
+  private(set) var changedWhileLocked = false
+  var unlockDelay = Duration.milliseconds(800)
+  private(set) var unlockJob: Task<Void, Never>?
   private(set) var foldAfterScan = false
   var serial = 0
   let dragToken = UUID().uuidString + ":"
@@ -612,6 +617,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   private func retryLayoutScan(close: Bool, retries: Int, background: Bool) {
     guard retries > 0 else {
+      trace.notice("scan unstable, close=\(close)")
       pendingReveal = nil
       foldAfterScan = false
       message = "分隔标记位置不稳定，已保留分组。请检查菜单栏布局后重新识别。"
@@ -705,7 +711,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
           target?.length = max(64, edge.maxX - (NSScreen.screens.first?.frame.minX ?? 0) + 4)
         }
       }
-      guard serial == ticket else { return }
+      guard serial == ticket, !screenLocked else { return }
       setEntryObstructed(true)
     }
   }
@@ -718,28 +724,60 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     items = []
     strip.items = []
   }
-  @objc func suspend() {
+  @objc func suspend(_ note: Notification? = nil) {
     foldedBeforeSleep = foldedBeforeSleep || resumeAfterGrant || foldAfterScan
       || (state != .expanded && state != .paused)
+    trace.notice("suspend \(note?.name.rawValue ?? "-", privacy: .public) locked=\(self.screenLocked) fold=\(self.foldedBeforeSleep)")
+    if screenLocked {
+      changedWhileLocked = true
+      return
+    }
     clear()
   }
   @objc func lockScreen() {
+    // Relocking before the delayed re-fold keeps that work for the next unlock.
+    let pending = unlockJob != nil
+    unlockJob?.cancel()
+    unlockJob = nil
+    if !screenLocked {
+      foldedBeforeLock = foldedBeforeSleep || resumeAfterGrant || foldAfterScan
+        || (state != .expanded && state != .paused)
+      changedWhileLocked = pending
+    }
     screenLocked = true
-    suspend()
+    missedEntry = false
+    dwell.reset()
+    hoverJob?.cancel()
+    hoverJob = nil
+    trace.notice("lock state=\(String(describing: self.state), privacy: .public) fold=\(self.foldedBeforeLock)")
   }
   @objc func unlockScreen() {
+    guard screenLocked else { return }
     screenLocked = false
-    screenChanged()
+    let fold = foldedBeforeLock || foldedBeforeSleep
+    let refresh = changedWhileLocked || (fold && state == .expanded)
+    trace.notice("unlock state=\(String(describing: self.state), privacy: .public) fold=\(fold) changed=\(self.changedWhileLocked)")
+    foldedBeforeLock = false
+    changedWhileLocked = false
+    guard refresh, supported, state != .paused else { return }
+    // The menu bar slides back in after unlock. Measure it once it settles.
+    unlockJob = Task {
+      try? await Task.sleep(for: unlockDelay)
+      guard !Task.isCancelled, !screenLocked else { return }
+      unlockJob = nil
+      foldedBeforeSleep = foldedBeforeSleep || fold
+      screenChanged()
+    }
   }
-  @objc func screenChanged() {
+  @objc func screenChanged(_ note: Notification? = nil) {
+    trace.notice("screen \(note?.name.rawValue ?? "-", privacy: .public) locked=\(self.screenLocked) state=\(String(describing: self.state), privacy: .public)")
+    if screenLocked {
+      changedWhileLocked = true
+      return
+    }
     guard supported, state != .paused else {
       foldedBeforeSleep = false
       return
-    }
-    // Keep foldedBeforeSleep for the unlock. Recover if the unlock post was missed.
-    if screenLocked {
-      guard !sessionLocked() else { return }
-      screenLocked = false
     }
     // Wake, active Space and display notifications often arrive as a burst.
     // The first callback expands the markers temporarily to measure them.
@@ -790,6 +828,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   private func setEntryObstructed(_ obstructed: Bool) {
     guard obstructed != entryObstructed else { return }
+    trace.notice("obstructed \(obstructed)")
     entryObstructed = obstructed
     syncShortcuts()
     if entryObstructed {
@@ -865,6 +904,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         return
       }
       guard bounds() != nil else {
+        trace.notice("scan found no markers, close=\(close)")
         foldAfterScan = false
         pendingReveal = nil
         message = "未检测到分隔标记，请在系统设置 → 菜单栏中允许显示 BarFold。"
@@ -907,6 +947,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     NSApp.activate()
   }
   @objc func toggle(_ sender: NSStatusBarButton) {
+    // A click means the session is unlocked even if the unlock post was missed.
+    if screenLocked { unlockScreen() }
     if NSApp.currentEvent?.modifierFlags.contains(.command) == true { return }
     if NSApp.currentEvent?.type == .rightMouseUp
       || NSApp.currentEvent?.modifierFlags.contains(.control) == true

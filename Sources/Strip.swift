@@ -579,7 +579,7 @@ extension Coordinator {
     return panel.frame
   }
   func tick() {
-    guard supported, !menuOpen, !moving, !aggregationPending,
+    guard supported, !menuOpen, !moving, !aggregationPending, !screenLocked,
       state == .closed || state == .floating || state == .normal
     else { return }
     let now = ProcessInfo.processInfo.systemUptime

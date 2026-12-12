@@ -76,29 +76,47 @@ import SwiftUI
       model.expand()
       precondition(!model.foldAfterScan && !model.busy && !model.foldedBeforeSleep)
     }
+    model.unlockDelay = .milliseconds(20)
     for state in [Coordinator.State.normal, .floating, .closed, .interacting] {
+      // Locking leaves the folded bar untouched, whatever the lock screen posts.
       model.state = state
-      model.sessionLocked = { true }
       model.lockScreen()
-      for _ in 0..<5 {
-        model.screenChanged()
-        precondition(model.state == .expanded && !model.foldAfterScan && model.foldedBeforeSleep)
-      }
-      model.sessionLocked = { false }
+      for _ in 0..<5 { model.screenChanged() }
+      model.suspend()
+      precondition(model.state == state && !model.foldAfterScan && model.changedWhileLocked)
       model.unlockScreen()
-      precondition(!model.screenLocked && model.foldAfterScan && !model.foldedBeforeSleep)
+      precondition(!model.screenLocked && model.state == state && model.unlockJob != nil)
+      try? await Task.sleep(for: .milliseconds(60))
+      precondition(model.state == .expanded && model.foldAfterScan && model.unlockJob == nil)
       model.screenChanged()
       precondition(model.foldAfterScan)
       model.expand()
     }
-    // A missed unlock post must not block later screen changes.
+    // Nothing happened while locked: unlock keeps the bar as it is.
     model.state = .closed
     model.lockScreen()
-    model.sessionLocked = { false }
-    model.screenChanged()
-    precondition(!model.screenLocked && model.foldAfterScan)
+    model.unlockScreen()
+    precondition(model.state == .closed && model.unlockJob == nil)
+    // A fold lost to some other path while locked is restored after unlock.
+    model.lockScreen()
+    model.state = .expanded
+    model.unlockScreen()
+    try? await Task.sleep(for: .milliseconds(60))
+    precondition(model.foldAfterScan)
+    // Relocking before the delayed fold cancels it.
     model.expand()
-    print("PASS · 锁屏期间不扫描，解锁后恢复折叠")
+    model.state = .closed
+    model.lockScreen()
+    model.screenChanged()
+    model.unlockScreen()
+    model.lockScreen()
+    try? await Task.sleep(for: .milliseconds(60))
+    precondition(model.state == .closed && model.screenLocked && model.unlockJob == nil)
+    model.unlockScreen()
+    try? await Task.sleep(for: .milliseconds(60))
+    precondition(model.foldAfterScan)
+    model.expand()
+    print("PASS · 锁屏时不展开，锁屏期间的事件延到解锁后统一收起")
     try? await Task.sleep(for: .milliseconds(350))
     precondition(model.state == .expanded && !model.busy && model.message.isEmpty)
     print("PASS · 暂停时不启动扫描，休眠及连续屏幕变化保留折叠状态，手动展开取消待办")
