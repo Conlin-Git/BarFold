@@ -1,17 +1,106 @@
 import AppKit
+import QuartzCore
 import SwiftUI
+
+extension Layout {
+  func activationZone(for item: Item, shortcut: Bool) -> Zone? {
+    guard !item.isSystemIndicator, let zone = rules.first(where: { $0.id == item.id })?.zone,
+      shortcut || zone == .folded else { return nil }
+    return zone
+  }
+
+  // The app may have been moved or relaunched since a rule was last saved.
+  // Keep the user's strip order, but use the current physical section.
+  mutating func registerCollapsed(_ additions: [Item], left: CGRect?) {
+    for item in additions {
+      let zone = Interaction.collapsedZone(item.frame, left: left)
+      let rule = Rule(id: item.id, name: item.name, zone: zone)
+      if let i = rules.firstIndex(where: { $0.id == item.id }) {
+        rules[i] = rule
+      } else {
+        rules.append(rule)
+      }
+    }
+  }
+}
+
+@MainActor final class StripContent: ObservableObject {
+  @Published var items = [Item]()
+  @Published var focused = -1
+  @Published var images = [String: NSImage]()
+
+  func moveFocus(_ direction: Int) {
+    guard !items.isEmpty else { focused = -1; return }
+    focused = min(items.count - 1, max(0, focused + direction))
+  }
+}
 
 final class StripPanel: NSPanel {
   weak var owner: Coordinator?
+  private var fadeLink: CADisplayLink?
+  private var fadeStart: CFTimeInterval = 0
+
+  func presentStrip(hover: Bool) {
+    endFade()
+    ignoresMouseEvents = false
+    alphaValue = 1
+    orderFrontRegardless()
+    if !hover { makeKey() }
+  }
+
+  func dismissStrip(animated: Bool) {
+    endFade()
+    guard isVisible else { return }
+    guard animated, occlusionState.contains(.visible),
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    else {
+      orderOut(nil)
+      return
+    }
+    ignoresMouseEvents = true
+    if isKeyWindow { resignKey() }
+    fadeStart = CACurrentMediaTime()
+    let link = displayLink(target: self, selector: #selector(fadeFrame(_:)))
+    fadeLink = link
+    link.add(to: .main, forMode: .common)
+    // A window display link stops ticking when the window is occluded. Break
+    // its strong target reference even if the final frame never arrives.
+    DispatchQueue.main.asyncAfter(deadline: .now() + Interaction.stripFade + 0.08) {
+      [weak self, weak link] in
+      guard let self, let link, self.fadeLink === link else { return }
+      self.endFade()
+      self.orderOut(nil)
+    }
+  }
+
+  // Only the current presentation can finish its fade. A second click must
+  // not let a stale completion hide a newly reopened panel.
+  @objc private func fadeFrame(_ link: CADisplayLink) {
+    guard link === fadeLink else { return }
+    let opacity = Interaction.stripOpacity(elapsed: link.timestamp - fadeStart)
+    alphaValue = opacity
+    if opacity == 0 || !occlusionState.contains(.visible) {
+      endFade()
+      orderOut(nil)
+    }
+  }
+
+  private func endFade() {
+    fadeLink?.invalidate()
+    fadeLink = nil
+  }
+
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
   override func keyDown(with event: NSEvent) {
-    guard let app = owner, app.state == .floating, !app.stripItems.isEmpty else { return }
+    guard let app = owner, app.state == .floating else { return }
     switch event.keyCode {
-    case 123: app.focused = max(0, app.focused - 1)
-    case 124: app.focused = min(app.stripItems.count - 1, app.focused + 1)
+    case 123: app.strip.moveFocus(-1)
+    case 124: app.strip.moveFocus(1)
     case 36, 76:
-      if app.stripItems.indices.contains(app.focused) { app.activate(app.stripItems[app.focused]) }
+      if app.strip.items.indices.contains(app.strip.focused) {
+        app.activate(app.strip.items[app.strip.focused])
+      }
     case 53: app.collapse()
     default: super.keyDown(with: event)
     }
@@ -21,141 +110,294 @@ final class StripPanel: NSPanel {
 extension Coordinator {
   func testEntry() {
     guard !moving && !busy else { return }
+    guard !entryObstructed else { return }
     if state == .expanded {
-      expandedBounds = bounds()
-      if ax && items.isEmpty && !ordinary {
-        refresh(thenClose: true)
+      guard let markers = bounds() else {
+        refreshIcons()
         return
       }
-      if !ordinary && !layout.ordered(items, in: .folded).isEmpty { widen(b) }
+      cancelJobs()
+      expandedBounds = markers
+      if !ordinary { widen(b) }
       state = .closed
     }
     if state == .closed {
       reveal()
+      if state == .floating {
+        dismissStripOnExit = true
+        schedulePointerCheck()
+      }
       visibleUntil = Date().addingTimeInterval(4)
     } else {
-      collapse()
+      // The preview button only dismisses this presentation. The lock is a
+      // user preference and applies again the next time the strip opens.
+      collapse(force: persistent && state == .floating)
     }
   }
   func reveal(hover: Bool = false) {
-    updatePermissions()
-    guard state == .closed else { return }
-    let hidden = layout.ordered(items, in: .folded)
-    if ax && !defaults.bool(forKey: "normal") && !hidden.isEmpty {
-      showStrip(hidden, hover: hover)
+    guard state == .closed, !entryObstructed else { return }
+    if !ordinary {
+      guard AXIsProcessTrusted() else {
+        updatePermissions()
+        return
+      }
+      showStrip(layout.strip(items), hover: hover)
     } else {
       cancelJobs()
-      narrow()
-      if !ordinary { widen(a) }
       state = .normal
-      normalArmed = true
       updateSymbol()
+      // Unfold only the section between A and B, including in ordinary mode.
+      widen(a)
+      // Hiding this native spacer lets macOS animate the remaining status items.
+      // AppKit removes its saved position on hide. Restore it before reinsertion.
+      if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+        let name = b.autosaveName,
+        let offset = defaults.object(forKey: "NSStatusItem Preferred Position " + name)
+          as? NSNumber,
+        offset.doubleValue.isFinite, offset.doubleValue > 0
+      {
+        b.isVisible = false
+        defaults.set(offset, forKey: "NSStatusItem Preferred Position " + name)
+      } else {
+        narrow(b)
+      }
       verifyEntry()
     }
   }
   private func showStrip(_ hidden: [Item], hover: Bool) {
-    let mouse =
-      persistent
-      ? (entry.button?.window?.frame.origin ?? NSEvent.mouseLocation) : NSEvent.mouseLocation
-    guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
-    else { return }
-    stripItems = hidden
-    focused = hover ? -1 : 0
-    let p =
-      panel
-      ?? StripPanel(
-        contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
-        defer: false)
+    let cursor = NSEvent.mouseLocation
+    let entryFrame = entry.button?.window?.frame
+    let pointer =
+      menuScreen(cursor) == nil || persistent
+      ? entryFrame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? cursor : cursor
+    lastStripAnchor = pointer
+    dismissStripOnExit = false
+    prepareStrip(hidden)
+    guard let p = panel else { return }
+    fitStrip()
+    state = .floating
+    p.presentStrip(hover: hover)
+    refreshStripImages(hidden)
+  }
+  func prepareStrip(_ hidden: [Item]) {
+    if strip.items != hidden { strip.items = hidden }
+    if strip.focused != -1 { strip.focused = -1 }
+    guard panel == nil else { return }
+    let p = StripPanel(
+      contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered, defer: false)
     panel = p
     p.owner = self
-    p.level = .popUpMenu
+    p.setAccessibilityLabel("BarFold 工具条")
+    p.level = .statusBar
     p.isOpaque = false
     p.backgroundColor = .clear
     p.hasShadow = true
+    p.animationBehavior = .none
     p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-    p.contentView = NSHostingView(rootView: StripView(model: self))
-    let width = hidden.reduce(CGFloat(56)) {
-      $0 + max(28, $1.frame.width) + defaults.double(forKey: "gap")
+    p.contentView = NSHostingView(rootView: StripView(model: self, strip: strip))
+  }
+  func fitStrip() {
+    guard let point = lastStripAnchor,
+      let screen = menuScreen(point) ?? NSScreen.screens.first(where: { $0.frame.contains(point) })
+        ?? NSScreen.main
+    else { return }
+    let gap = defaults.double(forKey: "gap")
+    let width = strip.items.reduce(Geometry.stripControls) {
+      $0 + Geometry.cellWidth($1.frame.width, gap: gap)
     }
     let rect = Geometry.anchor(
-      screen: screen.frame, pointer: mouse, height: 38, width: width,
-      top: max(screen.safeAreaInsets.top, NSStatusBar.system.thickness))
-    p.setFrame(rect, display: true)
-    let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    p.alphaValue = animate ? 0 : 1
-    p.orderFrontRegardless()
-    if animate {
-      NSAnimationContext.runAnimationGroup { context in
-        context.duration = 0.12
-        p.animator().alphaValue = 1
-      }
-    }
-    if !hover { p.makeKey() }
-    state = .floating
-    entry.button?.highlight(true)
-    takeSnapshots(hidden, live: true)
+      screen: screen.frame, pointer: point,
+      height: Geometry.stripHeight, width: strip.items.isEmpty ? 208 : width,
+      top: max(
+        screen.safeAreaInsets.top, NSStatusBar.system.thickness,
+        screen.frame.maxY - screen.visibleFrame.maxY))
+    if panel?.frame != rect { panel?.setFrame(rect, display: false) }
   }
-  func takeSnapshots(_ targets: [Item], live: Bool) {
+
+  // A newly launched app can publish its menu extra well after the process starts.
+  // Read its offscreen AX position without temporarily unfolding the entire bar.
+  func refreshMembership() {
+    guard ax, !ordinary, let markers = expandedBounds else { return }
+    membershipJob?.cancel()
+    // During an interaction the markers are temporary. Resume from the
+    // coordinator's transition to .closed, including after manual dismissal.
+    guard state == .closed || state == .floating else { return }
+    membershipJob = Task { [weak self] in
+      for wait in [700, 1800] {
+        try? await Task.sleep(for: .milliseconds(wait))
+        guard let self, !Task.isCancelled, !ordinary, !pendingApps.isEmpty,
+          state == .closed || state == .floating else { return }
+        let fresh = await discovery.scan(Array(pendingApps.values), y: markers.entry.midY)
+        guard !Task.isCancelled, !ordinary, state == .closed || state == .floating else { return }
+        let left = a.button?.window?.frame
+        var known = Set(items.map(\.id))
+        let additions = fresh.filter {
+          $0.unique && pendingApps[$0.pid]?.bundle == $0.bundle && known.insert($0.id).inserted
+        }
+        guard !additions.isEmpty else { continue }
+        items += additions
+        var next = layout
+        next.registerCollapsed(additions, left: left)
+        if layout != next {
+          layout = next
+          save()
+        }
+        refreshVisibleStrip()
+      }
+      if !Task.isCancelled { self?.pendingApps.removeAll() }
+    }
+  }
+  func refreshVisibleStrip() {
+    guard state == .floating else { return }
+    let folded = layout.strip(items)
+    guard folded != strip.items else { return }
+    prepareStrip(folded)
+    fitStrip()
+    refreshStripImages(folded)
+  }
+  func refreshImage(_ item: Item) {
+    guard state == .expanded, !busy, !moving, capture, ax else { return }
     snapshotJob?.cancel()
-    guard capture && ax else { return }
+    let ticket = serial
+    let scale = entry.button?.window?.backingScaleFactor ?? 2
+    message = ""
+    snapshotJob = Task {
+      // An icon behind a notch can still provide a unique independent window.
+      // Snapshots.collect performs its own before/after hit tests for screen crops.
+      let verified = await discovery.stillMatches(item)
+      guard !Task.isCancelled, ticket == serial else { return }
+      guard verified else {
+        message = "无法确认\(item.name)的位置，请先刷新图标。"
+        return
+      }
+      let result = await Snapshots.collect(
+        [item], scale: scale, visibleBand: menuBand,
+        discovery: discovery)
+      guard !Task.isCancelled, ticket == serial, items.contains(item),
+        CGPreflightScreenCaptureAccess() else { return }
+      let unchanged = await discovery.stillMatches(item)
+      guard !Task.isCancelled, ticket == serial, items.contains(item),
+        CGPreflightScreenCaptureAccess() else { return }
+      guard unchanged, let image = result[item.id] else {
+        message = "未能更新\(item.name)图标，已保留上次快照。"
+        return
+      }
+      images[item.id] = NSImage(
+        cgImage: image,
+        size: NSSize(
+          width: CGFloat(image.width) / scale,
+          height: CGFloat(image.height) / scale))
+      metrics = "已更新 \(item.name) · \(images.count) 个快照"
+    }
+  }
+  private func refreshStripImages(_ targets: [Item]) {
+    snapshotJob?.cancel()
+    guard capture && ax && !targets.isEmpty else { return }
     let scale = entry.button?.window?.backingScaleFactor ?? 2
     let ticket = serial
-    snapshotJob = Task {
-      repeat {
-        let fresh =
-          live
-          ? await discovery.scan(
-            ProcessInfoItem.running().filter { p in targets.contains { $0.pid == p.pid } },
-            y: targets.first?.frame.midY ?? 0) : targets
-        let values = await Snapshots.collect(
-          fresh.filter { c in targets.contains { $0.id == c.id } }, scale: scale,
-          visibleBand: live ? nil : menuBand, discovery: discovery)
-        guard !Task.isCancelled, ticket == serial, CGPreflightScreenCaptureAccess() else { return }
-        for (id, img) in values {
-          images[id] = NSImage(
-            cgImage: img,
-            size: NSSize(width: CGFloat(img.width) / scale, height: CGFloat(img.height) / scale))
-        }
-        if !live {
-          images = images.filter { values[$0.key] != nil }
-          metrics = "已识别 \(items.count) 个图标 · \(images.count) 个快照"
+    snapshotJob = Task { [weak self, discovery] in
+      let ids = Set(targets.map(\.id))
+      // Quick glances use the cached icons without waking ScreenCaptureKit.
+      try? await Task.sleep(for: .milliseconds(280))
+      while !Task.isCancelled, self?.serial == ticket, self?.state == .floating {
+        let fresh = await discovery.scan(
+          ProcessInfoItem.targets(targets), y: targets[0].frame.midY
+        ).filter { ids.contains($0.id) }
+        guard !Task.isCancelled, self?.serial == ticket else { return }
+        let values = await Snapshots.collect(fresh, scale: scale, discovery: discovery)
+        guard !Task.isCancelled, self?.serial == ticket, self?.state == .floating else { return }
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+          self?.updatePermissions()
           return
         }
-        // Retain the last verified snapshot while the original is offscreen.
-        try? await Task.sleep(for: .seconds(3))
-      } while !Task.isCancelled && state == .floating
+        self?.applyStripImages(values, from: fresh, scale: scale)
+        try? await Task.sleep(for: .milliseconds(self?.persistent == true ? 1000 : 2000))
+      }
     }
   }
+  func applyStripImages(_ values: [String: CGImage], from fresh: [Item], scale: CGFloat) {
+    guard !values.isEmpty else { return }
+    let live = Layout.reusableIcons(previous: fresh, current: strip.items)
+    var next = images
+    var changed = false
+    for (id, img) in values where live.contains(id) {
+      // Compare verified snapshots before invalidating every SwiftUI button.
+      let size = NSSize(width: CGFloat(img.width) / scale, height: CGFloat(img.height) / scale)
+      if let old = next[id], old.size == size,
+        let previous = old.cgImage(forProposedRect: nil, context: nil, hints: nil),
+        previous.bitmapInfo == img.bitmapInfo,
+        let a = previous.dataProvider?.data, let b = img.dataProvider?.data, CFEqual(a, b)
+      {
+        continue
+      }
+      next[id] = NSImage(cgImage: img, size: size)
+      changed = true
+    }
+    if changed { images = next }
+  }
   func activate(_ item: Item, shortcut: Bool = false, secondary: Bool = false) {
-    guard state == .floating || shortcut else { return }
+    guard state == .floating || shortcut, !shortcut || item.unique, state != .paused,
+      !ordinary, !moving, !busy, !entryObstructed,
+      items.contains(item), let zone = layout.activationZone(for: item, shortcut: shortcut)
+    else { return }
+    guard AXIsProcessTrusted() else {
+      updatePermissions()
+      return
+    }
     cancelJobs()
-    narrow()
+    // Each request supersedes the previous interaction. A second shortcut
+    // must not inherit an open always-hidden section from the first one.
+    switch zone {
+    case .pinned:
+      widen(b)
+      narrow(a)
+    case .folded:
+      widen(a)
+      narrow(b)
+    case .hidden:
+      narrow()
+    }
     state = .interacting
     message = ""
+    guard item.unique else {
+      manual("未能唯一确认“\(item.name)”的位置，请点击原图标。")
+      return
+    }
     let ticket = serial
-    actionJob = Task {
+    actionJob = Task { [weak self, discovery, menuProbe] in
       var resolved: Item?
-      for ms in [220, 140, 240] {
+      for ms in [45, 65, 110, 160, 220] {
         try? await Task.sleep(for: .milliseconds(ms))
-        guard serial == ticket, !Task.isCancelled else { return }
+        guard self?.serial == ticket, !Task.isCancelled else { return }
         let found = await discovery.scan(
-          ProcessInfoItem.running().filter { $0.pid == item.pid && $0.bundle == item.bundle },
+          ProcessInfoItem.targets([item]),
           y: item.frame.midY)
-        guard serial == ticket, !Task.isCancelled else { return }
+        guard self?.serial == ticket, !Task.isCancelled else { return }
         resolved = found.first(where: { $0.id == item.id && $0.unique })
         if let current = resolved, current.frame.minX >= 0 { break }
       }
       guard let current = resolved else {
-        manual("未能唯一确认“\(item.name)”的位置，请点击原图标。")
+        if self?.items.contains(item) != true {
+          self?.collapse()
+          return
+        }
+        self?.manual("未能唯一确认“\(item.name)”的位置，请点击原图标。")
         return
       }
       // This is an AX action on a resolved element, never a coordinate click.
       let initial = await discovery.popups(current.pid)
-      guard serial == ticket, !Task.isCancelled else { return }
+      guard self?.serial == ticket, !Task.isCancelled else { return }
+      guard let owner = NSRunningApplication(processIdentifier: current.pid), !owner.isTerminated,
+        owner.bundleIdentifier == current.bundle, self?.items.contains(item) == true
+      else {
+        self?.collapse()
+        return
+      }
       var result = await discovery.press(current, secondary: secondary)
-      if result == .unavailable && secondary, let band = menuBand,
+      if result == .unavailable && secondary && !current.requiresAXPress, let band = self?.menuBand,
         Interaction.visibleIcon(current.frame, in: band) != nil,
-        await discovery.hitTest(current), serial == ticket, !Task.isCancelled,
+        await discovery.hitTest(current), self?.serial == ticket, !Task.isCancelled, !owner.isTerminated,
         NSRunningApplication(processIdentifier: current.pid)?.bundleIdentifier == current.bundle,
         let source = CGEventSource(stateID: .combinedSessionState)
       {
@@ -176,26 +418,33 @@ extension Coordinator {
           result = .pending
         }
       }
-      guard serial == ticket, !Task.isCancelled else { return }
+      guard self?.serial == ticket, !Task.isCancelled else { return }
       switch result {
       case .unavailable:
-        manual("“\(item.name)”不提供此菜单动作，请直接点击原图标。")
+        self?.manual("“\(item.name)”不提供此菜单动作，请直接点击原图标。")
         return
       case .changed:
-        manual("“\(item.name)”位置已变化，请刷新图标。")
+        self?.manual("“\(item.name)”位置已变化，请刷新图标。")
         return
       case .failed(let code):
-        manual("“\(item.name)”未响应菜单操作（\(code)），请点击原图标。")
+        self?.manual("“\(item.name)”未响应菜单操作（\(code)），请点击原图标。")
         return
       case .accepted, .pending: break
       }
+      guard self?.shouldMonitorActivation(ticket) == true else { return }
       var observed = MenuLifetime()
-      for tick in 0..<600 {
+      var tick = 0
+      while !Task.isCancelled {
+        tick += 1
         try? await Task.sleep(for: .milliseconds(200))
-        guard serial == ticket, !Task.isCancelled else { return }
+        guard self?.shouldMonitorActivation(ticket) == true else { return }
+        if owner.isTerminated {
+          self?.collapse()
+          return
+        }
         let popup = !(await discovery.popups(current.pid)).subtracting(initial).isEmpty
         let selected = popup || observed.sawPopup ? nil : await discovery.selected(current)
-        guard serial == ticket, !Task.isCancelled else { return }
+        guard let self, shouldMonitorActivation(ticket) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let phase = observed.update(popup: popup, selected: selected, now: now, delay: timeout)
         switch phase {
@@ -212,10 +461,45 @@ extension Coordinator {
         }
         if phase == .waiting && tick >= 10 { break }
       }
-      if ticket == serial {
-        manual(result == .pending ? "应用未回报菜单状态，点入口可收起。" : "菜单状态不可确认，点入口可收起。")
+      if self?.shouldMonitorActivation(ticket) == true, let delay = self?.timeout {
+        // Some menu extras open a document, or directly toggle a setting. They
+        // never get a selected state. Give them the same grace period without
+        // interrupting a visible popup or repeating the original press.
+        self?.menuFeedback = "未检测到菜单，\(Int(delay)) 秒后收起"
+        var quietSince = ProcessInfo.processInfo.systemUptime
+        while !Task.isCancelled && self?.serial == ticket {
+          try? await Task.sleep(for: .milliseconds(350))
+          guard self?.shouldMonitorActivation(ticket) == true else { return }
+          if owner.isTerminated {
+            self?.collapse()
+            return
+          }
+          let now = ProcessInfo.processInfo.systemUptime
+          let tracking: Bool
+          if let band = self?.menuBand {
+            tracking = await menuProbe.trackingMenu(near: band)
+          } else {
+            tracking = false
+          }
+          guard let self, shouldMonitorActivation(ticket) else { return }
+          if NSEvent.pressedMouseButtons != 0 || tracking {
+            quietSince = now
+          } else if now - quietSince >= timeout {
+            collapse()
+            return
+          }
+        }
       }
     }
+  }
+  func shouldMonitorActivation(_ ticket: Int) -> Bool {
+    guard serial == ticket, !Task.isCancelled, state == .interacting else { return false }
+    guard autoRehide else {
+      menuFeedback = "点击入口可收起图标"
+      entry?.button?.toolTip = menuFeedback
+      return false
+    }
+    return true
   }
   private func manual(_ text: String) {
     menuFeedback = ""
@@ -223,43 +507,94 @@ extension Coordinator {
     entry.button?.toolTip = text
     state = .interacting
   }
+  func schedulePointerCheck() {
+    guard let timer else { return }
+    let hover = state == .closed && Interaction.hoverTime(normal: ordinary, trigger: trigger) != nil
+    let watch =
+      supported
+      && (hover || state == .normal || (state == .floating && dismissStripOnExit && !persistent))
+    timer.tolerance = 0.008
+    timer.fireDate = watch ? Date(timeIntervalSinceNow: Interaction.pointerPoll) : .distantFuture
+  }
+  // A timer can fire just before the deadline. Don't add a whole polling
+  // interval to the last few milliseconds of a dwell or dismissal.
+  private func checkBeforeNextTick(_ remaining: TimeInterval) {
+    guard let timer, remaining > 0, remaining < timer.timeInterval else { return }
+    timer.fireDate = Date(timeIntervalSinceNow: remaining)
+  }
   func tick() {
     guard supported, !menuOpen, !moving, state == .closed || state == .floating || state == .normal
     else { return }
+    let now = ProcessInfo.processInfo.systemUptime
     let mouse = NSEvent.mouseLocation
     let screen = menuScreen(mouse)
-    let onBar = screen != nil
-    let over = entry.button?.window?.frame.contains(mouse) ?? false
     if state == .closed {
-      guard let screen else {
+      guard let screen, let interval = Interaction.hoverTime(normal: ordinary, trigger: trigger),
+        NSEvent.pressedMouseButtons == 0, !NSEvent.modifierFlags.contains(.command)
+      else {
         dwell.reset()
+        hoverJob?.cancel()
+        hoverJob = nil
         return
       }
-      let interval = Interaction.hoverTime(normal: ordinary, trigger: trigger)
-      let eligible =
-        interval != nil && NSEvent.pressedMouseButtons == 0
-        && (over || blankPoint(mouse, screen: screen))
-      if dwell.fire(eligible, now: ProcessInfo.processInfo.systemUptime, interval: interval) {
-        reveal(hover: true)
+      guard hoverJob == nil else { return }
+      hoverJob = Task {
+        let blank = await blankPoint(mouse, screen: screen)
+        guard !Task.isCancelled else { return }
+        hoverJob = nil
+        let current = NSEvent.mouseLocation
+        let eligible =
+          blank && !menuOpen && !moving && state == .closed && menuScreen(current) == screen
+          && NSEvent.pressedMouseButtons == 0 && !NSEvent.modifierFlags.contains(.command)
+          && Interaction.hoverTime(normal: ordinary, trigger: trigger) == interval
+          && Interaction.blank(
+            CGPoint(x: current.x, y: cachedBand.midY), on: cachedBand, excluding: blocked)
+        let checked = ProcessInfo.processInfo.systemUptime
+        let idle = CGEventSource.secondsSinceLastEventType(
+          .combinedSessionState, eventType: .mouseMoved)
+        if dwell.fire(eligible, now: checked, interval: interval, point: current, idle: idle) {
+          reveal(hover: true)
+        } else if let remaining = dwell.remaining(at: checked, interval: interval) {
+          checkBeforeNextTick(remaining)
+        }
       }
       return
     }
-    if state == .floating && persistent { return }
-    if let limit = visibleUntil, Date() < limit && !onBar && panel?.frame.contains(mouse) != true {
+    if state == .floating && (persistent || !dismissStripOnExit) { return }
+    if let limit = visibleUntil,
+      Date() < limit && screen == nil && panel?.frame.contains(mouse) != true
+    {
       return
     }
     visibleUntil = nil
-    if state == .normal && !normalArmed { return }
     let inside = state == .floating && panel?.frame.insetBy(dx: -5, dy: -8).contains(mouse) == true
-    if onBar || inside || NSEvent.pressedMouseButtons != 0 {
+    if screen != nil || inside || NSEvent.pressedMouseButtons != 0 {
       outsideSince = nil
       return
     }
-    if outsideSince == nil { outsideSince = Date() }
-    if let since = outsideSince,
-      Date().timeIntervalSince(since) >= (state == .floating ? 0.28 : 0.55)
-    {
-      collapse()
+    if outsideSince == nil { outsideSince = now }
+    guard let since = outsideSince else { return }
+    let remaining = since + (state == .floating ? 0.28 : Interaction.normalLeaveDelay) - now
+    if remaining > 0 {
+      checkBeforeNextTick(remaining)
+      return
     }
+    if state == .normal && monitorPopup, let band = menuBand {
+      guard popupJob == nil, now - lastPopupCheck >= 0.22 else { return }
+      lastPopupCheck = now
+      popupJob = Task {
+        let open = await menuProbe.trackingMenu(near: band)
+        guard !Task.isCancelled else { return }
+        popupJob = nil
+        if !open && outsideSince == since && !menuOpen && !moving
+          && NSEvent.pressedMouseButtons == 0 && menuScreen(NSEvent.mouseLocation) == nil
+        {
+          monitorPopup = false
+          collapse()
+        }
+      }
+      return
+    }
+    collapse()
   }
 }

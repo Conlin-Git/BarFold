@@ -35,7 +35,7 @@ final class FolderFeed: Sendable {
       }
       conn.start(queue: self.queue)
       self.receive(conn, Data())
-      self.queue.asyncAfter(deadline: .now() + 60) { conn.cancel() }
+      self.queue.asyncAfter(deadline: .now() + 60) { [weak conn] in conn?.cancel() }
     }
     server.start(queue: queue)
   }
@@ -65,33 +65,48 @@ final class FolderFeed: Sendable {
         return
       }
       let filename = String(path.dropFirst(self.token.count + 2))
-      let url = self.folder.appendingPathComponent(filename)
-      let valid =
-        filename == "appcast.xml"
-        || filename.range(
-          of: #"^BarFold-[0-9]+(\.[0-9]+){1,3}(-from-[0-9]+(\.[0-9]+){1,3})?\.(zip|delta)$"#,
-          options: .regularExpression) != nil
       let xml = filename == "appcast.xml"
-      var payload: Data?
-      if valid,
-        url.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path
-          == self.folder.standardizedFileURL.path,
-        let info = try? url.resourceValues(forKeys: [
-          .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
-        ]),
-        info.isRegularFile == true, info.isSymbolicLink != true,
-        (info.fileSize ?? Int.max) < (xml ? 1_048_576 : 67_108_864)
-      {
-        payload = try? Data(contentsOf: url)
-      }
-      let status = payload == nil ? "404 Not Found" : "200 OK"
+      let file = self.openFile(filename)
+      let status = file == nil ? "404 Not Found" : "200 OK"
       let type = xml ? "application/xml" : "application/octet-stream"
-      var response = Data(
-        "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(payload?.count ?? 0)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+      let response = Data(
+        "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(file?.size ?? 0)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
           .utf8)
-      if parts[0] == "GET", let payload { response += payload }
-      conn.send(content: response, completion: .contentProcessed { _ in conn.cancel() })
+      let body = parts[0] == "GET" ? file : nil
+      conn.send(content: response, completion: .contentProcessed { error in
+        guard error == nil, let body else { conn.cancel(); return }
+        Self.sendNext(conn, file: body.handle, remaining: body.size)
+      })
     }
+  }
+  // Size and stream the same open file, even if an update package is replaced
+  // during a request. HEAD requests never read the archive into memory.
+  private func openFile(_ name: String) -> (handle: FileHandle, size: Int)? {
+    let xml = name == "appcast.xml"
+    guard xml || name.range(
+      of: #"^BarFold-[0-9]+(\.[0-9]+){1,3}(-from-[0-9]+(\.[0-9]+){1,3})?\.(zip|delta)$"#,
+      options: .regularExpression) != nil else { return nil }
+    let url = folder.appendingPathComponent(name)
+    guard url.resolvingSymlinksInPath().deletingLastPathComponent().standardizedFileURL.path
+      == folder.standardizedFileURL.path else { return nil }
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+      info.st_size >= 0, info.st_size < (xml ? 1_048_576 : 67_108_864)
+    else { return nil }
+    return (handle, Int(info.st_size))
+  }
+  private static func sendNext(_ conn: NWConnection, file: FileHandle, remaining: Int) {
+    guard remaining > 0,
+      let chunk = try? file.read(upToCount: min(remaining, 128 * 1024)), !chunk.isEmpty
+    else { conn.cancel(); return }
+    let rest = remaining - chunk.count
+    conn.send(content: chunk, completion: .contentProcessed { error in
+      guard error == nil, rest > 0 else { conn.cancel(); return }
+      sendNext(conn, file: file, remaining: rest)
+    })
   }
 }
 
@@ -117,6 +132,9 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   private var readFeed = false
 
   func start(_ source: URL? = nil) {
+    ready = false
+    feed = nil
+    bridge = nil
     if let source {
       directory = source
     } else if let path = UserDefaults.standard.string(forKey: "updatesFolder") {
@@ -140,13 +158,15 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
             startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
           self.controller = c
           do { try c.updater.start() } catch {
+            self.controller = nil
             self.fail(error.localizedDescription)
             return
           }
           self.automatic = c.updater.automaticallyChecksForUpdates
           self.last = c.updater.lastUpdateCheckDate
           c.updater.publisher(for: \.canCheckForUpdates).sink { [weak self] value in
-            self?.ready = value
+            guard let self else { return }
+            self.ready = value && self.feed != nil
           }.store(in: &self.observers)
         }
         self.ready = self.controller?.updater.canCheckForUpdates ?? false
@@ -161,6 +181,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   private func fail(_ message: String) {
     status = message
     ready = false
+    feed = nil
     if probe {
       print("ERROR", message)
       exit(2)

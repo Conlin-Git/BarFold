@@ -4,6 +4,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor enum StatusIcon {
+  enum ImportError: Error { case invisible }
+  private static var cache = [String: NSImage]()
   static let symbols = [
     "macwindow", "ellipsis", "circle.fill", "capsule.lefthalf.filled", "cube", "leaf.fill",
     "flame.fill", "heart.fill", "chevron.down", "rectangle.compress.vertical", "square.stack.3d.up",
@@ -12,31 +14,21 @@ import UniformTypeIdentifiers
     URL.applicationSupportDirectory.appendingPathComponent("BarFold/status.png")
   }
   static func image(_ name: String) -> NSImage? {
+    if let existing = cache[name] { return existing }
+    let result = load(name)
+    cache[name] = result
+    return result
+  }
+  private static func load(_ name: String) -> NSImage? {
     if name == "transparent" { return NSImage(size: NSSize(width: 16, height: 16)) }
-    if name == "custom", let bytes = try? Data(contentsOf: file),
-      let rep = NSBitmapImageRep(data: bytes)
+    if name == "custom", let rep = try? thumbnail(from: file),
+      let template = try? isTemplate(rep)
     {
       let size = scale(CGSize(width: rep.pixelsWide, height: rep.pixelsHigh), to: 17)
       let out = NSImage(size: size)
       rep.size = size
       out.addRepresentation(rep)
-      var mono = true
-      var transparent = false
-      for y in 0..<rep.pixelsHigh {
-        for x in 0..<rep.pixelsWide {
-          guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
-          if c.alphaComponent < 0.05 {
-            transparent = true
-            continue
-          }
-          if abs(c.redComponent - c.blueComponent) > 0.04
-            || abs(c.redComponent - c.greenComponent) > 0.04
-          {
-            mono = false
-          }
-        }
-      }
-      out.isTemplate = mono && transparent
+      out.isTemplate = template
       return out
     }
     return NSImage(systemSymbolName: name, accessibilityDescription: "BarFold")
@@ -52,18 +44,46 @@ import UniformTypeIdentifiers
     picker.allowsMultipleSelection = false
     picker.prompt = "用作菜单栏图标"
     guard picker.runModal() == .OK, let url = picker.url else { return false }
+    try importIcon(from: url, to: file)
+    cache.removeValue(forKey: "custom")
+    return true
+  }
+  private static func thumbnail(from url: URL) throws -> NSBitmapImageRep {
     let options: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 64,
     ]
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-      let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-      let data = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+      let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     else { throw CocoaError(.fileReadCorruptFile) }
+    return NSBitmapImageRep(cgImage: cg)
+  }
+  static func isTemplate(_ rep: NSBitmapImageRep) throws -> Bool {
+    var visible = false, transparent = false
+    for y in 0..<rep.pixelsHigh {
+      for x in 0..<rep.pixelsWide {
+        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+        if c.alphaComponent == 0 {
+          transparent = true
+          continue
+        }
+        visible = true
+        if abs(c.redComponent - c.blueComponent) > 0.04
+          || abs(c.redComponent - c.greenComponent) > 0.04 { return false }
+      }
+    }
+    guard visible else { throw ImportError.invisible }
+    return transparent
+  }
+  static func importIcon(from url: URL, to destination: URL) throws {
+    let rep = try thumbnail(from: url)
+    _ = try isTemplate(rep)
+    guard let data = rep.representation(using: .png, properties: [:]) else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
     try FileManager.default.createDirectory(
-      at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try data.write(to: file, options: .atomic)
-    return true
+      at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try data.write(to: destination, options: .atomic)
   }
 }
 
@@ -131,7 +151,7 @@ enum IconSpacing: String, CaseIterable, Identifiable {
 
 extension Coordinator {
   var trigger: BarTrigger {
-    BarTrigger(rawValue: defaults.string(forKey: "trigger") ?? "") ?? .hover
+    BarTrigger(rawValue: defaults.string(forKey: "trigger") ?? "") ?? .icon
   }
   var ordinary: Bool { defaults.bool(forKey: "normal") || !ax }
   var persistent: Bool { !ordinary && defaults.bool(forKey: "keepStrip") }
@@ -155,41 +175,28 @@ extension Coordinator {
   }
   func menuScreen(_ point: NSPoint) -> NSScreen? {
     NSScreen.screens.first { screen in
-      screen.frame.contains(point)
-        && point.y >= screen.frame.maxY
-          - max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
+      Interaction.inMenuBar(
+        point, screen: screen.frame,
+        height: max(screen.safeAreaInsets.top, NSStatusBar.system.thickness))
     }
   }
   // Query only the menu strip. Avoid hit-testing over titles, status items, notches and system controls.
-  func blankPoint(_ point: CGPoint, screen: NSScreen) -> Bool {
+  func blankPoint(_ point: CGPoint, screen: NSScreen) async -> Bool {
     guard let primary = NSScreen.screens.first, NSMenu.menuBarVisible() else { return false }
     let band = CGRect(
       x: screen.frame.minX, y: primary.frame.maxY - screen.frame.maxY, width: screen.frame.width,
       height: max(screen.safeAreaInsets.top, NSStatusBar.system.thickness))
     let cg = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
     let now = ProcessInfo.processInfo.systemUptime
-    if now - cachedAt > 0.45 || cachedBand != band
-      || activePID != NSWorkspace.shared.frontmostApplication?.processIdentifier
-    {
-      activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    if now - cachedAt > 0.45 || cachedBand != band || activePID != pid {
+      let regions = await menuProbe.regions(in: band, pid: ax ? pid : nil)
+      guard !Task.isCancelled, pid == NSWorkspace.shared.frontmostApplication?.processIdentifier
+      else { return false }
+      activePID = pid
       cachedAt = now
       cachedBand = band
-      let windows =
-        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-        as? [[String: Any]] ?? []
-      blocked = windows.compactMap { w -> CGRect? in
-        guard let layer = w[kCGWindowLayer as String] as? Int,
-          layer >= CGWindowLevelForKey(.mainMenuWindow),
-          let info = w[kCGWindowBounds as String] as? NSDictionary,
-          let r = CGRect(dictionaryRepresentation: info),
-          r.intersects(band), r.width < band.width * 0.88, r.height <= band.height + 8
-        else { return nil }
-        return r
-      }
-      var end = band.minX + min(600, band.width * 0.46)
-      if ax, let pid = activePID, let edge = Discovery.menuEdge(pid) { end = edge }
-      blocked.append(
-        CGRect(x: band.minX, y: band.minY, width: max(72, end - band.minX), height: band.height))
+      blocked = regions
       blocked.append(CGRect(x: band.maxX - 130, y: band.minY, width: 130, height: band.height))
       if let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
         blocked.append(CGRect(x: l.maxX, y: band.minY, width: r.minX - l.maxX, height: band.height))
@@ -203,54 +210,118 @@ extension Coordinator {
   }
   func observeClick(_ event: NSEvent) {
     guard supported, !moving, !menuOpen, state != .paused else { return }
-    let mouse = NSEvent.mouseLocation
-    let down = event.type == .leftMouseDown || event.type == .rightMouseDown
-    if state == .normal || state == .interacting {
-      if down && menuScreen(mouse) != nil {
-        normalArmed = false
-      } else if down && menuScreen(mouse) == nil && state == .normal {
-        normalArmed = true
-        outsideSince = Date()
-      }
+    // The pointer can already be outside by the time a queued panel event arrives.
+    // Never dismiss the strip before its own button receives the press.
+    if let origin = event.window, origin === panel || origin === entry?.button?.window { return }
+    let mouse: CGPoint
+    if let window = event.window {
+      mouse = window.convertPoint(toScreen: event.locationInWindow)
+    } else if let point = event.cgEvent?.location, let primary = NSScreen.screens.first {
+      mouse = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
+    } else {
+      mouse = NSEvent.mouseLocation
     }
-    if state == .floating, down, panel?.frame.contains(mouse) != true,
-      menuScreen(mouse) == nil, !persistent
+    let down = event.type == .leftMouseDown || event.type == .rightMouseDown
+    if state == .normal && down {
+      monitorPopup = menuScreen(mouse) != nil
+      outsideSince = nil
+      lastPopupCheck = 0
+    }
+    // The eye toggles on release. Don't dismiss on its mouse-down or the
+    // same click would immediately reopen the preview.
+    if event.window === window, let host = window?.contentView,
+      previewButtonFrame.contains(host.convert(event.locationInWindow, from: nil))
+    { return }
+    if state == .floating, down, !persistent,
+      !(entry.button?.window?.frame.contains(mouse) ?? false),
+      !(panel?.isVisible == true && panel?.frame.contains(mouse) == true)
     {
       collapse()
       return
     }
-    guard Interaction.permitsClick(normal: ordinary, trigger: trigger, onEntry: false),
-      event.type == .leftMouseUp,
+    guard event.type == .leftMouseDown, state == .closed,
+      !ordinary, trigger == .click,
       !event.modifierFlags.contains(.command), let screen = menuScreen(mouse),
-      !(entry.button?.window?.frame.contains(mouse) ?? false),
-      blankPoint(mouse, screen: screen)
+      !(entry.button?.window?.frame.contains(mouse) ?? false)
     else { return }
     if event.window != nil
       && (event.window === b.button?.window || event.window === a.button?.window)
     {
       return
     }
-    if state == .closed { reveal() } else if state == .floating { collapse() }
+    hoverJob?.cancel()
+    hoverJob = Task {
+      let blank = await blankPoint(mouse, screen: screen)
+      guard !Task.isCancelled else { return }
+      hoverJob = nil
+      guard blank, !ordinary, trigger == .click, !menuOpen, !moving else { return }
+      if state == .closed { reveal() }
+    }
   }
   func switchMode() {
-    if state == .paused { return }
+    updateSymbol()
+    syncShortcuts()
+    guard state != .paused, !moving else { return }
+    dwell.reset()
+    if ordinary && (state == .floating || state == .closed) {
+      membershipJob?.cancel()
+      pendingApps.removeAll()
+      if state == .floating { collapse(force: true) }
+      schedulePointerCheck()
+      return
+    }
     expand()
-    collapse()
+    rescanSoon(close: true)
   }
-  func togglePinned() {
+  func setPinned(_ enabled: Bool) {
+    guard !ordinary, enabled != persistent else { return }
+    defaults.set(enabled, forKey: "keepStrip")
     if persistent && state == .closed {
       reveal(hover: true)
-    } else if !persistent && state == .floating {
+    } else if persistent && state == .expanded && !layoutSession {
       collapse()
+    } else if !persistent && state == .floating {
+      dismissStripOnExit = true
+      outsideSince = nil
+    }
+    schedulePointerCheck()
+    if enabled && !defaults.bool(forKey: "skipPinHint") {
+      let alert = NSAlert()
+      alert.messageText = "工具条已锁定"
+      alert.informativeText = "工具条会留在屏幕上并持续刷新图标。再次点击锁形按钮即可解除锁定。"
+      alert.showsSuppressionButton = true
+      alert.suppressionButton?.title = "下次不再提醒"
+      alert.addButton(withTitle: "确定")
+      menuOpen = true
+      NSApp.activate()
+      alert.runModal()
+      menuOpen = false
+      if alert.suppressionButton?.state == .on { defaults.set(true, forKey: "skipPinHint") }
     }
   }
 }
 
 extension Discovery {
-  nonisolated static func menuEdge(_ pid: pid_t) -> CGFloat? {
+  func regions(in band: CGRect, pid: pid_t?) -> [CGRect] {
+    let windows =
+      CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+      as? [[String: Any]] ?? []
+    var blocked = windows.compactMap { w -> CGRect? in
+      guard let layer = w[kCGWindowLayer as String] as? Int,
+        layer >= CGWindowLevelForKey(.mainMenuWindow),
+        let info = w[kCGWindowBounds as String] as? NSDictionary,
+        let r = CGRect(dictionaryRepresentation: info), r.intersects(band),
+        r.width < band.width * 0.88, r.height <= band.height + 8
+      else { return nil }
+      return r
+    }
+    blocked.append(Interaction.titleRegion(on: band, menuWidth: pid.flatMap(Self.menuWidth)))
+    return blocked
+  }
+  nonisolated static func menuWidth(_ pid: pid_t) -> CGFloat? {
     let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(app, 0.04)
     func attribute(_ item: AXUIElement, _ key: String) -> CFTypeRef? {
+      AXUIElementSetMessagingTimeout(item, 0.04)
       var value: CFTypeRef?
       guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else {
         return nil
@@ -260,7 +331,14 @@ extension Discovery {
     guard let bar = attribute(app, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID(),
       let menu = attribute(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement]
     else { return nil }
+    var origin = CGPoint.zero
+    if let p = attribute(bar as! AXUIElement, kAXPositionAttribute),
+      CFGetTypeID(p) == AXValueGetTypeID()
+    {
+      AXValueGetValue(p as! AXValue, .cgPoint, &origin)
+    }
     for child in menu.reversed().prefix(4) {
+      if Task.isCancelled { return nil }
       guard let p = attribute(child, kAXPositionAttribute),
         let s = attribute(child, kAXSizeAttribute),
         CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
@@ -270,7 +348,7 @@ extension Discovery {
       if AXValueGetValue(p as! AXValue, .cgPoint, &point),
         AXValueGetValue(s as! AXValue, .cgSize, &size), size.width > 0
       {
-        return point.x + size.width
+        return point.x + size.width - origin.x
       }
     }
     return nil

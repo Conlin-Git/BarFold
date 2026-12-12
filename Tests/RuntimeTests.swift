@@ -1,0 +1,182 @@
+import AppKit
+import SwiftUI
+
+// Runs in a standalone executable with its own preferences domain. No real
+// status items or global shortcuts are installed. No screen capture is used.
+@main @MainActor struct RuntimeTests {
+  static func main() async throws {
+    _ = NSApplication.shared
+    NSApp.setActivationPolicy(.prohibited)
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try iconImport(root)
+    await transitions()
+    await StripTests.run()
+    await settings(rounds: CommandLine.arguments.contains("--stress") ? 50 : 4)
+    try await updates(root)
+  }
+
+  private static func iconImport(_ root: URL) throws {
+    let input = root.appendingPathComponent("source.png")
+    let output = root.appendingPathComponent("icon.png")
+    func write(_ color: NSColor?) throws {
+      let context = CGContext(data: nil, width: 128, height: 96, bitsPerComponent: 8,
+        bytesPerRow: 512, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      if let color {
+        context.setFillColor(color.cgColor)
+        context.fill(CGRect(x: 12, y: 12, width: 64, height: 64))
+      }
+      let image = NSBitmapImageRep(cgImage: context.makeImage()!)
+      try image.representation(using: .png, properties: [:])!.write(to: input)
+      try StatusIcon.importIcon(from: input, to: output)
+    }
+    for color in [NSColor.black, .red] {
+      try write(color)
+      let image = NSBitmapImageRep(data: try Data(contentsOf: output))!
+      let template = try StatusIcon.isTemplate(image)
+      precondition(image.pixelsWide == 64 && image.pixelsHigh == 48 && template == (color == .black))
+    }
+    let before = try Data(contentsOf: output)
+    do {
+      try write(nil)
+      preconditionFailure("透明图片覆盖了图标")
+    } catch StatusIcon.ImportError.invisible {}
+    try Data("invalid".utf8).write(to: input)
+    do {
+      try StatusIcon.importIcon(from: input, to: output)
+      preconditionFailure("损坏图片覆盖了图标")
+    } catch is CocoaError {}
+    let after = try Data(contentsOf: output)
+    precondition(before == after && StatusIcon.image("transparent") != nil)
+    print("PASS · 自定义图标缩放、透明模板、彩色原图，拒绝完全透明与损坏文件并保留旧图")
+  }
+
+  private static func transitions() async {
+    let model = Coordinator()
+    guard model.supported else { return }
+    model.ax = true
+    model.state = .paused
+    model.screenChanged()
+    model.refreshIcons()
+    model.rescanSoon()
+    precondition(!model.busy && model.state == .paused && model.rescanJob == nil)
+    for state in [Coordinator.State.normal, .floating, .closed, .interacting, .expanded] {
+      model.state = state
+      model.suspend()
+      model.suspend()
+      for _ in 0..<10 {
+        model.screenChanged()
+        precondition(model.state == .expanded && model.foldAfterScan == (state != .expanded))
+      }
+      model.expand()
+      precondition(!model.foldAfterScan && !model.busy && !model.foldedBeforeSleep)
+    }
+    try? await Task.sleep(for: .milliseconds(350))
+    precondition(model.state == .expanded && !model.busy && model.message.isEmpty)
+    print("PASS · 暂停时不启动扫描，休眠及连续屏幕变化保留折叠状态，手动展开取消待办")
+    // Keep test preferences in the registration domain of this executable.
+    model.defaults.register(defaults: ["normal": false, "keepStrip": true])
+    model.performToolbarAction(.preview)
+    precondition(model.foldAfterScan && model.items.isEmpty)
+    model.expand()
+    model.state = .floating
+    model.testEntry()
+    precondition(model.state == .closed && model.persistent)
+    print("PASS · 首次预览等候识别，隐藏预览保留锁定偏好")
+  }
+
+  private struct WeakView {
+    weak var view: NSView?
+  }
+  private static func settings(rounds: Int) async {
+    let model = Coordinator()
+    var refs = [WeakView]()
+    func buttons(_ view: NSView) -> [NSButton] {
+      if let button = view as? NSButton { return [button] }
+      return view.subviews.flatMap { buttons($0) }
+    }
+    for round in 0..<rounds {
+      let normal = (round / 2).isMultiple(of: 2)
+      model.ax = round.isMultiple(of: 2)
+      model.capture = !normal
+      let trigger = BarTrigger.allCases[round % BarTrigger.allCases.count]
+      UserDefaults.standard.register(defaults: [
+        "delay": [Double.nan, .infinity, -1, 15, 60][round % 5],
+        "normal": normal, "autoRehide": !model.ax, "trigger": trigger.rawValue,
+      ])
+      precondition(model.autoRehide == !model.ax)
+      for page in 0...5 {
+        autoreleasepool {
+          model.page = page
+          let host = NSHostingView(rootView: Preferences(model: model))
+          host.frame = NSRect(x: 0, y: 0, width: 860, height: 660)
+          host.safeAreaRegions = []
+          host.sizingOptions = []
+          host.layoutSubtreeIfNeeded()
+          if page == 0 {
+            let radios = buttons(host).filter { BarTrigger(rawValue: $0.title) != nil }
+            precondition(radios.count == 3 && radios.allSatisfy { $0.isEnabled == !normal })
+            precondition(radios.filter { $0.state == .on }.map(\.title) == [trigger.rawValue])
+          }
+          refs.append(WeakView(view: host))
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+      }
+    }
+    for topic in [LearningTopic.basics, .faq, .permissions] {
+      let sheet = NSHostingView(rootView: LearningSheet(topic: topic, hub: model.shortcuts))
+      precondition(sheet.fittingSize.height < 640)
+    }
+    try? await Task.sleep(for: .milliseconds(150))
+    precondition(refs.allSatisfy { $0.view == nil })
+    print("PASS · 三种触发互斥、普通模式置灰、教程尺寸、全部 \(refs.count) 个设置宿主释放")
+  }
+
+  private static func updates(_ root: URL) async throws {
+    let feed = try FolderFeed(root)
+    defer { withExtendedLifetime(feed) {} }
+    let (urls, handler) = AsyncStream<String?>.makeStream()
+    feed.start { url in
+      handler.yield(url)
+      handler.finish()
+    }
+    let timeout = Task {
+      try await Task.sleep(for: .seconds(8))
+      handler.finish()
+    }
+    var iterator = urls.makeAsyncIterator()
+    guard let value = await iterator.next(), let value, let base = URL(string: value) else {
+      preconditionFailure("回环监听未启动")
+    }
+    timeout.cancel()
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    func request(_ name: String, head: Bool = false, code: Int = 200) async throws -> (Data, Int) {
+      var request = URLRequest(url: base.deletingLastPathComponent().appendingPathComponent(name))
+      request.timeoutInterval = 5
+      request.httpMethod = head ? "HEAD" : "GET"
+      let (bytes, response) = try await session.data(for: request)
+      precondition((response as? HTTPURLResponse)?.statusCode == code)
+      return (bytes, Int(response.expectedContentLength))
+    }
+    let name = "BarFold-1.2.7.zip"
+    let source = root.appendingPathComponent(name)
+    let body = Data((0..<(512 * 1024 + 73)).map { UInt8(truncatingIfNeeded: $0) })
+    try body.write(to: source)
+    let head = try await request(name, head: true)
+    precondition(head.0.isEmpty && head.1 == body.count)
+    for _ in 0..<12 {
+      let result = try await request(name)
+      precondition(result.0 == body && result.1 == body.count)
+    }
+    let link = "BarFold-1.0.zip"
+    try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(link), withDestinationURL: source)
+    for filename in [link, "source.png", "BarFold-9.99.zip"] {
+      let result = try await request(filename, code: 404)
+      precondition(result.0.isEmpty)
+    }
+    print("PASS · 回环更新 HEAD 和 12 次跨块传输，拒绝软链接、无关和不存在的文件")
+  }
+}

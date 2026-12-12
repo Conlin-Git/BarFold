@@ -32,10 +32,14 @@ struct Shortcut: Codable, Equatable {
   private var ids = [UInt32: String]()
   private var sequence: UInt32 = 0
   private var callback: ((String) -> Void)?
+  private var record: ((Shortcut) -> Void)?
+  private var enabled = Set<String>()
   @Published private(set) var keys = [String: Shortcut]()
+  @Published private(set) var recordingID: String?
   @Published var conflict = ""
   func start(_ callback: @escaping (String) -> Void) {
     self.callback = callback
+    guard handle == nil else { return }
     var type = EventTypeSpec(
       eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
     let result = InstallEventHandler(
@@ -51,7 +55,7 @@ struct Shortcut: Codable, Equatable {
         else { return OSStatus(eventNotHandledErr) }
         let target = Unmanaged<ShortcutHub>.fromOpaque(context).takeUnretainedValue()
         let id = hotID.id
-        MainActor.assumeIsolated { if let key = target.ids[id] { target.callback?(key) } }
+        MainActor.assumeIsolated { if let key = target.ids[id] { target.receive(key) } }
         return noErr
       }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handle)
     guard result == noErr else {
@@ -61,14 +65,54 @@ struct Shortcut: Codable, Equatable {
     if let bytes = UserDefaults.standard.data(forKey: "shortcuts"),
       let entries = try? JSONDecoder().decode([String: Shortcut].self, from: bytes)
     {
-      for (id, combo) in entries where !id.hasPrefix("session:") { bind(id, combo, save: false) }
+      keys = entries.filter { !$0.key.hasPrefix("session:") }
+    }
+  }
+  // Carbon delivers an existing binding before NSButton.keyDown. Route it
+  // through the recorder so retyping it never opens an app or the strip.
+  func receive(_ id: String) {
+    guard let combo = keys[id] else { return }
+    if let record { record(combo) } else { callback?(id) }
+  }
+  func beginRecording(_ id: String, accept: @escaping (Shortcut) -> Void) {
+    if !conflict.isEmpty { conflict = "" }
+    record = accept
+    recordingID = id
+  }
+  func endRecording(_ id: String) {
+    guard recordingID == id else { return }
+    record = nil
+    recordingID = nil
+  }
+  // Do not consume shortcuts for an inactive mode, a missing app or a paused manager.
+  func enable(_ targets: Set<String>) {
+    guard enabled != targets else { return }
+    enabled = targets
+    for id in Set(registered.keys).subtracting(targets) {
+      if let old = registered.removeValue(forKey: id) { UnregisterEventHotKey(old) }
+      ids = ids.filter { $0.value != id }
+    }
+    for id in targets where registered[id] == nil {
+      if let combo = keys[id] { bind(id, combo, save: false) }
     }
   }
   func bind(_ id: String, _ combo: Shortcut?, save: Bool = true) {
-    conflict = ""
-    if let combo, keys[id]?.code == combo.code, keys[id]?.modifiers == combo.modifiers { return }
+    if save { conflict = "" }
+    if let combo, registered[id] != nil, keys[id]?.code == combo.code,
+      keys[id]?.modifiers == combo.modifiers
+    {
+      return
+    }
+    if let combo,
+      keys.contains(where: {
+        $0.key != id && $0.value.code == combo.code && $0.value.modifiers == combo.modifiers
+      })
+    {
+      conflict = "这个组合已分配给其他图标或全局快捷键。"
+      return
+    }
     var next: EventHotKeyRef?
-    if let combo {
+    if let combo, enabled.contains(id) {
       sequence += 1
       let hot = EventHotKeyID(signature: 0x4246_4C44, id: sequence)
       guard
@@ -93,12 +137,19 @@ struct Shortcut: Codable, Equatable {
     }
   }
   func stop() {
+    callback = nil
+    if let recordingID { endRecording(recordingID) }
+    unregister()
+  }
+  private func unregister() {
+    enabled.removeAll()
     for (_, h) in registered { UnregisterEventHotKey(h) }
     registered.removeAll()
     ids.removeAll()
     if let handle { RemoveEventHandler(handle) }
     handle = nil
   }
+  isolated deinit { unregister() }
 }
 
 struct HotKeyControl: View {
@@ -124,6 +175,7 @@ private struct Recorder: NSViewRepresentable {
   let label: String
   func makeNSView(context: Context) -> RecordButton { RecordButton() }
   func updateNSView(_ view: RecordButton, context: Context) {
+    if view.key != id || view.hub !== hub { view.cancelRecording() }
     view.key = id
     view.hub = hub
     view.normal = label
@@ -143,13 +195,29 @@ private final class RecordButton: NSButton {
   required init?(coder: NSCoder) { fatalError() }
   override var acceptsFirstResponder: Bool { true }
   @objc private func begin() {
-    window?.makeFirstResponder(self)
+    guard !recording, let hub, let window, window.makeFirstResponder(self) else { return }
     recording = true
     title = "按下组合键…"
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(resignedKey(_:)), name: NSWindow.didResignKeyNotification,
+      object: window)
+    hub.beginRecording(key) { [weak self] combo in self?.commit(combo) }
   }
-  override func resignFirstResponder() -> Bool {
+  @objc private func resignedKey(_ notification: Notification) { cancelRecording() }
+  func cancelRecording() {
+    guard recording else { return }
+    NotificationCenter.default.removeObserver(
+      self, name: NSWindow.didResignKeyNotification, object: window)
     recording = false
     title = normal
+    hub?.endRecording(key)
+  }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    cancelRecording()
+    super.viewWillMove(toWindow: newWindow)
+  }
+  override func resignFirstResponder() -> Bool {
+    cancelRecording()
     return super.resignFirstResponder()
   }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -164,29 +232,55 @@ private final class RecordButton: NSButton {
       super.keyDown(with: event)
       return
     }
-    if event.keyCode == 51 {
-      hub?.bind(key, nil)
-    } else if event.keyCode != 53 {
+    switch event.keyCode {
+    case 51, 117: commit(nil)
+    case 53:
+      cancelRecording()
+      window?.makeFirstResponder(nil)
+    default:
       guard let combo = Shortcut(event) else {
         title = "请加修饰键"
         return
       }
-      hub?.bind(key, combo)
+      commit(combo)
     }
-    recording = false
-    title = hub?.keys[key]?.label ?? "录制快捷键"
+  }
+  private func commit(_ combo: Shortcut?) {
+    guard recording else { return }
+    hub?.bind(key, combo)
+    normal = hub?.keys[key]?.label ?? "录制快捷键"
+    cancelRecording()
     window?.makeFirstResponder(nil)
   }
 }
 
 extension Coordinator {
+  func syncShortcuts() {
+    var targets = Set<String>()
+    if supported && state != .paused && !entryObstructed {
+      targets.insert("global")
+      if !ordinary {
+        targets.formUnion(items.filter { $0.unique && !$0.isSystemIndicator }.map(\.id))
+      }
+    }
+    shortcuts.enable(targets)
+  }
   func useShortcut(_ id: String) {
-    guard supported, state != .paused, !moving, !busy, !menuOpen else { return }
-    if id == "global" {
-      if state == .closed { reveal() } else { collapse() }
+    guard supported, state != .paused, !moving, !busy, !menuOpen, !entryObstructed else {
       return
     }
-    guard !ordinary, let item = items.first(where: { $0.id == id }), item.unique else { return }
+    if id == "global" {
+      if state == .closed {
+        reveal()
+        if state == .normal { visibleUntil = Date().addingTimeInterval(4) }
+      } else {
+        collapse(force: true)
+      }
+      return
+    }
+    guard !ordinary, let item = items.first(where: { $0.id == id }), item.unique,
+      !item.isSystemIndicator
+    else { return }
     activate(item, shortcut: true)
   }
 }

@@ -8,79 +8,148 @@ struct ProcessInfoItem: Sendable {
   let name: String
 
   @MainActor static func running() -> [Self] {
-    NSWorkspace.shared.runningApplications.compactMap { app in
-      guard let bundle = app.bundleIdentifier, app != .current, !app.isTerminated,
-        app.activationPolicy != .prohibited
-          || ["com.apple.controlcenter", "com.apple.systemuiserver"].contains(bundle)
+    NSWorkspace.shared.runningApplications.compactMap { Self.process($0) }
+  }
+  @MainActor static func process(_ app: NSRunningApplication) -> Self? {
+    guard let bundle = app.bundleIdentifier, app != .current, !app.isTerminated,
+      app.activationPolicy != .prohibited
+        || ["com.apple.controlcenter", "com.apple.systemuiserver"].contains(bundle)
+    else { return nil }
+    return Self(pid: app.processIdentifier, bundle: bundle, name: app.localizedName ?? bundle)
+  }
+  @MainActor static func targets(_ items: [Item]) -> [Self] {
+    var seen = Set<pid_t>()
+    return items.compactMap { item in
+      guard seen.insert(item.pid).inserted,
+        let app = NSRunningApplication(processIdentifier: item.pid),
+        app.bundleIdentifier == item.bundle
       else { return nil }
-      return Self(pid: app.processIdentifier, bundle: bundle, name: app.localizedName ?? bundle)
+      return Self.process(app)
     }
+  }
+
+  // Count identifiers before dropping items whose frames are temporarily
+  // unavailable. A hidden sibling still makes a repeated label ambiguous.
+  func identify(_ rows: [(label: String, frame: CGRect?)]) -> [(index: Int, item: Item)] {
+    let counts = rows.reduce(into: [String: Int]()) { $0[$1.label, default: 0] += 1 }
+    return rows.enumerated().compactMap { index, row in
+      guard !Task.isCancelled, let frame = row.frame else { return nil }
+      let stable = !row.label.isEmpty && counts[row.label] == 1
+      let unique = stable || rows.count == 1
+      let key =
+        stable
+        ? bundle + "#" + row.label
+        : (rows.count == 1 ? bundle + "#single" : "session:\(pid):\(index)")
+      let suffix = rows.count > 1 ? " · \(index + 1)" : ""
+      let item = Item(
+        id: key,
+        name: Item.displayName(bundle: bundle, identifier: row.label, fallback: name + suffix),
+        pid: pid, bundle: bundle, frame: frame, stable: unique,
+        movable: Item.canMove(bundle: bundle, identifier: row.label, unique: unique), unique: unique)
+      return (index, item)
+    }
+  }
+}
+
+// Use monotonic deadlines. Scans often cover only the open strip's apps, so a
+// PID missing from one scan need not have exited. Evict by age instead.
+struct ScanBackoff {
+  private var deadlines = [pid_t: (bundle: String, until: ContinuousClock.Instant)]()
+  var count: Int { deadlines.count }
+  mutating func expire(at now: ContinuousClock.Instant = .now) {
+    guard !deadlines.isEmpty else { return }
+    deadlines = deadlines.filter { $0.value.until > now }
+  }
+  mutating func record(_ process: ProcessInfoItem, at now: ContinuousClock.Instant = .now) {
+    deadlines[process.pid] = (process.bundle, now + .seconds(30))
+  }
+  func skips(_ process: ProcessInfoItem) -> Bool {
+    deadlines[process.pid]?.bundle == process.bundle
   }
 }
 
 // All AX handles stay on this serial executor, including when a process times out.
 actor Discovery {
-  private var retryAfter: [pid_t: Date] = [:]
+  private var backoff = ScanBackoff()
+  private struct Timeout: Error {}
   private struct Node {
     let item: Item
     let element: AXUIElement
   }
-  private func read(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
+  private func read(_ el: AXUIElement, _ key: String) throws -> CFTypeRef? {
+    try Task.checkCancellation()
+    // AX timeouts belong to individual handles. A child does not inherit
+    // the timeout of the application or the menu bar we obtained it from.
+    AXUIElementSetMessagingTimeout(el, 0.12)
     var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(el, key as CFString, &value) == .success else { return nil }
-    return value
+    let status = AXUIElementCopyAttributeValue(el, key as CFString, &value)
+    if status == .cannotComplete { throw Timeout() }
+    return status == .success ? value : nil
   }
-  private func frame(_ element: AXUIElement) -> CGRect? {
-    guard let p = read(element, kAXPositionAttribute), let s = read(element, kAXSizeAttribute),
+  private func frame(_ position: CFTypeRef?, _ sizeValue: CFTypeRef?) -> CGRect? {
+    guard let p = position, let s = sizeValue,
       CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
     else { return nil }
     var point = CGPoint.zero
     var size = CGSize.zero
     guard AXValueGetValue(p as! AXValue, .cgPoint, &point),
       AXValueGetValue(s as! AXValue, .cgSize, &size),
+      point.x.isFinite, point.y.isFinite,
       size.width > 1, size.width < 800, size.height > 1, size.height < 100
     else { return nil }
     return CGRect(origin: point, size: size)
   }
+  private func attributes(_ element: AXUIElement) throws -> (label: String, frame: CGRect?) {
+    try Task.checkCancellation()
+    AXUIElementSetMessagingTimeout(element, 0.12)
+    let keys = [kAXIdentifierAttribute, kAXPositionAttribute, kAXSizeAttribute]
+    var values: CFArray?
+    let status = AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &values)
+    if status == .cannotComplete { throw Timeout() }
+    if status == .success, let fields = values as? [AnyObject], fields.count == keys.count {
+      return (fields[0] as? String ?? "", frame(fields[1], fields[2]))
+    }
+    // Some third-party extras only implement individual attribute requests.
+    return try (
+      read(element, kAXIdentifierAttribute) as? String ?? "",
+      frame(read(element, kAXPositionAttribute), read(element, kAXSizeAttribute)))
+  }
   private func nodes(_ process: ProcessInfoItem) -> [Node] {
-    let app = AXUIElementCreateApplication(process.pid)
-    AXUIElementSetMessagingTimeout(app, 0.12)
-    var value: CFTypeRef?
-    let result = AXUIElementCopyAttributeValue(app, kAXExtrasMenuBarAttribute as CFString, &value)
-    if result == .cannotComplete { retryAfter[process.pid] = Date().addingTimeInterval(30) }
-    guard result == .success, let bar = value, CFGetTypeID(bar) == AXUIElementGetTypeID(),
-      let children = read(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement]
-    else { return [] }
-    let labels = children.map { read($0, kAXIdentifierAttribute) as? String ?? "" }
-    return children.enumerated().compactMap { index, el in
-      guard let box = frame(el) else { return nil }
-      let label = labels[index]
-      let stable = !label.isEmpty && labels.filter { $0 == label }.count == 1
-      let unique = stable || children.count == 1
-      let key =
-        stable
-        ? process.bundle + "#" + label
-        : (children.count == 1 ? process.bundle + "#single" : "session:\(process.pid):\(index)")
-      let suffix = children.count > 1 ? " · \(index+1)" : ""
-      return Node(
-        item: Item(
-          id: key, name: process.name + suffix, pid: process.pid, bundle: process.bundle,
-          frame: box, stable: unique, movable: unique && !process.bundle.hasPrefix("com.apple."),
-          unique: unique), element: el)
+    do {
+      return try readNodes(process)
+    } catch is Timeout {
+      backoff.record(process)
+      return []
+    } catch {
+      return []
     }
   }
+  private func readNodes(_ process: ProcessInfoItem) throws -> [Node] {
+    let app = AXUIElementCreateApplication(process.pid)
+    guard let bar = try read(app, kAXExtrasMenuBarAttribute),
+      CFGetTypeID(bar) == AXUIElementGetTypeID(),
+      let children = try read(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement]
+    else { return [] }
+    let rows = try children.map(attributes)
+    return process.identify(rows).map { Node(item: $0.item, element: children[$0.index]) }
+  }
   func scan(_ processes: [ProcessInfoItem], y: CGFloat) -> [Item] {
-    guard AXIsProcessTrusted() else { return [] }
+    guard !Task.isCancelled, AXIsProcessTrusted() else { return [] }
+    backoff.expire()
     var result = [Item]()
-    for p in processes where (retryAfter[p.pid] ?? .distantPast) < Date() {
+    for p in processes where !backoff.skips(p) {
       if Task.isCancelled { return [] }
-      result += nodes(p).map(\.item).filter { abs($0.frame.midY - y) < 8 }
+      result += autoreleasepool {
+        nodes(p).map(\.item).filter { abs($0.frame.midY - y) < 8 }
+      }
     }
     let groups = Dictionary(grouping: result, by: \.id)
     return result.filter { groups[$0.id]?.count == 1 }.sorted { $0.frame.minX < $1.frame.minX }
   }
   private func resolve(_ item: Item) -> Node? {
-    guard AXIsProcessTrusted(), item.unique else { return nil }
+    guard !Task.isCancelled, AXIsProcessTrusted(), item.unique,
+      NSRunningApplication(processIdentifier: item.pid)?.bundleIdentifier == item.bundle
+    else { return nil }
     let matches = nodes(.init(pid: item.pid, bundle: item.bundle, name: item.name)).filter {
       $0.item.id == item.id && $0.item.unique
     }
@@ -88,6 +157,9 @@ actor Discovery {
       Geometry.reliableMatch(item.frame, node.item.frame)
     else { return nil }
     return node
+  }
+  func stillMatches(_ item: Item) -> Bool {
+    resolve(item) != nil
   }
   func hitTest(_ item: Item) -> Bool {
     guard resolve(item) != nil else { return false }
@@ -97,7 +169,7 @@ actor Discovery {
     guard
       AXUIElementCopyElementAtPosition(system, Float(item.frame.midX), Float(item.frame.midY), &el)
         == .success,
-      let el, let actual = frame(el), Geometry.reliableMatch(item.frame, actual)
+      let el, let actual = try? attributes(el).frame, Geometry.reliableMatch(item.frame, actual)
     else { return false }
     var pid: pid_t = 0
     return AXUIElementGetPid(el, &pid) == .success && pid == item.pid
@@ -112,6 +184,10 @@ actor Discovery {
     guard AXUIElementCopyActionNames(node.element, &actions) == .success,
       let names = actions as? [String]
     else { return .unavailable }
+    if item.requiresAXPress {
+      guard names.contains(kAXPressAction) else { return .unavailable }
+      return perform(kAXPressAction, on: node.element)
+    }
     let choices = secondary ? [kAXShowMenuAction] : [kAXPressAction, kAXShowMenuAction]
     guard let action = choices.first(where: names.contains) else {
       // For a standard single-menu extra AXPress opens its only attached menu.
@@ -123,8 +199,8 @@ actor Discovery {
     return perform(action, on: node.element)
   }
   private func hasAttachedMenu(_ element: AXUIElement) -> Bool {
-    guard let children = read(element, kAXChildrenAttribute) as? [AXUIElement] else { return false }
-    return children.contains { read($0, kAXRoleAttribute) as? String == kAXMenuRole }
+    guard let children = try? read(element, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+    return children.contains { (try? read($0, kAXRoleAttribute)) as? String == kAXMenuRole }
   }
   private func perform(_ action: String, on element: AXUIElement) -> PressResult {
     guard !Task.isCancelled else { return .changed }
@@ -156,30 +232,155 @@ actor Discovery {
   }
   func selected(_ item: Item) -> Bool? {
     guard let node = resolve(item) else { return nil }
-    return read(node.element, kAXSelectedAttribute) as? Bool
+    return (try? read(node.element, kAXSelectedAttribute)) as? Bool
+  }
+
+  // Observe the presence of a popup, without reading menu contents or keyboard input.
+  func trackingMenu(near band: CGRect) -> Bool {
+    let windows =
+      CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return windows.contains { w in
+      guard let level = w[kCGWindowLayer as String] as? Int,
+        level > CGWindowLevelForKey(.statusWindow),
+        level <= CGWindowLevelForKey(.popUpMenuWindow),
+        let info = w[kCGWindowBounds as String] as? NSDictionary,
+        let box = CGRect(dictionaryRepresentation: info)
+      else { return false }
+      return box.height >= 20 && box.width >= 20 && abs(box.minY - band.maxY) < 24
+        && box.midX > band.minX && box.midX < band.maxX
+    }
   }
 }
 
 enum Snapshots {
+  struct Candidate {
+    let pid: pid_t
+    let hosted: Bool
+    let frame: CGRect
+  }
+  static func match(_ item: Item, in candidates: [Candidate]) -> Int? {
+    var direct: Int?, hosted: Int?
+    var multipleHosted = false
+    for (index, window) in candidates.enumerated()
+    where (item.pid == window.pid || window.hosted)
+      && Interaction.matchesIcon(item.frame, window.frame)
+    {
+      if window.pid == item.pid {
+        guard direct == nil else { return nil }
+        direct = index
+      } else if hosted == nil {
+        hosted = index
+      } else {
+        multipleHosted = true
+      }
+    }
+    return direct ?? (multipleHosted || !item.unique ? nil : hosted)
+  }
+  static func hasVisiblePixels(_ image: CGImage) -> Bool {
+    // ScreenCaptureKit returns 8-bit BGRA for SDR. Padded bytes at the end of
+    // each row are not pixels and can be nonzero even for a transparent frame.
+    guard image.bitsPerPixel == 32, image.bitsPerComponent == 8 else { return false }
+    let littleEndian = image.byteOrderInfo == .order32Little
+    let alpha: Int
+    switch image.alphaInfo {
+    case .premultipliedFirst, .first: alpha = littleEndian ? 3 : 0
+    case .premultipliedLast, .last: alpha = littleEndian ? 0 : 3
+    case .noneSkipFirst, .noneSkipLast: return true
+    default: return false
+    }
+    let row = image.bytesPerRow, width = image.width, height = image.height
+    guard row > 0, width <= row / 4, let data = image.dataProvider?.data,
+      height <= CFDataGetLength(data) / row, let bytes = CFDataGetBytePtr(data)
+    else { return false }
+    return withExtendedLifetime(data) {
+      for y in 0..<height {
+        let start = bytes + y * row + alpha
+        for x in 0..<width where start[x * 4] > 32 { return true }
+      }
+      return false
+    }
+  }
   static func collect(
-    _ items: [Item], scale: CGFloat, visibleBand: CGRect? = nil, discovery: Discovery? = nil
+    _ items: [Item], scale: CGFloat, visibleBand: CGRect? = nil, discovery: Discovery? = nil,
+    cachedIDs: Set<String> = []
   ) async -> [String: CGImage] {
-    guard !items.isEmpty, CGPreflightScreenCaptureAccess(),
+    var images = await captureBatch(items, scale: scale, visibleBand: visibleBand, discovery: discovery)
+    guard !Task.isCancelled else { return [:] }
+    // The system may recompose menu windows during the first layout scan.
+    // Only retry visible, uncached, identifiable misses, never a pinned strip's polling loop.
+    guard let visibleBand, let discovery, images.count < items.count else { return images }
+    let missing = items.filter {
+      $0.unique && images[$0.id] == nil && !cachedIDs.contains($0.id)
+        && Interaction.visibleIcon($0.frame, in: visibleBand) != nil
+    }
+    guard !missing.isEmpty else { return images }
+    do { try await Task.sleep(for: .milliseconds(75)) } catch { return [:] }
+    var confirmed = [Item]()
+    for item in missing where !Task.isCancelled {
+      if await discovery.stillMatches(item) { confirmed.append(item) }
+    }
+    let retry = await captureBatch(confirmed, scale: scale, visibleBand: visibleBand, discovery: discovery)
+    guard !Task.isCancelled, CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else { return [:] }
+    images.merge(retry) { previous, _ in previous }
+    return images
+  }
+
+  private static func captureBatch(
+    _ items: [Item], scale: CGFloat, visibleBand: CGRect?, discovery: Discovery?
+  ) async -> [String: CGImage] {
+    guard !Task.isCancelled, !items.isEmpty, CGPreflightScreenCaptureAccess(),
       let content = try? await SCShareableContent.excludingDesktopWindows(
         true, onScreenWindowsOnly: false)
     else { return [:] }
+    guard !Task.isCancelled else { return [:] }
     let windows = content.windows.filter {
       $0.windowLayer >= CGWindowLevelForKey(.mainMenuWindow)
         && $0.windowLayer <= CGWindowLevelForKey(.statusWindow) + 1
     }
-    var output = [String: CGImage]()
-    for item in items where !Task.isCancelled {
-      let matches = windows.filter { w in
-        (w.owningApplication?.processID == item.pid
-          || w.owningApplication?.bundleIdentifier == "com.apple.controlcenter")
-          && Interaction.matchesIcon(item.frame, w.frame)
+    let candidates = windows.map { window in
+      let owner = window.owningApplication
+      return Candidate(
+        pid: owner?.processID ?? -1, hosted: owner?.bundleIdentifier == "com.apple.controlcenter",
+        frame: window.frame)
+    }
+    let batch = CaptureBatch(windows)
+    // At most two screenshots may be outstanding. Each task receives its own
+    // filter/configuration, and the parent alone mutates the image cache.
+    return await withTaskGroup(of: (String, CGImage?).self) { group in
+      var output = [String: CGImage]()
+      for (position, item) in items.enumerated() {
+        if position >= 2, let (id, image) = await group.next() { output[id] = image }
+        guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else {
+          group.cancelAll()
+          return [:]
+        }
+        let index = match(item, in: candidates)
+        group.addTask {
+          let image = await batch.capture(
+            item, index: index, scale: scale,
+            visibleBand: visibleBand, discovery: discovery)
+          return (item.id, image)
+        }
       }
-      if matches.count == 1, let window = matches.first {
+      for await (id, image) in group { output[id] = image }
+      return !Task.isCancelled && CGPreflightScreenCaptureAccess() ? output : [:]
+    }
+  }
+
+  // SCWindow and SCContentFilter are non-Sendable. Keep the snapshot of
+  // available windows isolated and overlap only the asynchronous captures.
+  private actor CaptureBatch {
+    let windows: [SCWindow]
+    init(_ windows: sending [SCWindow]) { self.windows = windows }
+
+    func capture(
+      _ item: Item, index: Int?, scale: CGFloat, visibleBand: CGRect?, discovery: Discovery?
+    ) async -> CGImage? {
+      guard !Task.isCancelled else { return nil }
+      if let index {
+        let window = windows[index]
+        let filter = SCContentFilter(desktopIndependentWindow: window)
         let c = SCStreamConfiguration()
         c.showsCursor = false
         c.capturesAudio = false
@@ -187,25 +388,26 @@ enum Snapshots {
         c.width = max(1, Int(window.frame.width * scale))
         c.height = max(1, Int(window.frame.height * scale))
         if let image = try? await SCScreenshotManager.captureImage(
-          contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: c),
-          let data = image.dataProvider?.data, let pixels = CFDataGetBytePtr(data),
-          image.bitsPerPixel == 32,
-          stride(from: 3, to: CFDataGetLength(data), by: 4).contains(where: { pixels[$0] > 32 })
+          contentFilter: filter, configuration: c),
+          !Task.isCancelled, hasVisiblePixels(image)
         {
-          output[item.id] = image
-          continue
+          // A hosted window can move to a different owner while a capture
+          // is in flight. A position match alone does not identify its icon.
+          if window.owningApplication?.processID != item.pid {
+            guard let discovery, await discovery.stillMatches(item) else { return nil }
+          }
+          return image
         }
       }
       // Some menu extras are composited by Control Center and have no independent window.
       // Limit the fallback to a visible, identity-checked status item while expanded.
-      guard let band = visibleBand, let discovery, item.unique,
+      guard !Task.isCancelled, let band = visibleBand, let discovery, item.unique,
         let rect = Interaction.visibleIcon(item.frame, in: band),
         await discovery.hitTest(item), !Task.isCancelled, CGPreflightScreenCaptureAccess(),
         let image = try? await SCScreenshotManager.captureImage(in: rect),
         !Task.isCancelled, await discovery.hitTest(item)
-      else { continue }
-      output[item.id] = image
+      else { return nil }
+      return image
     }
-    return output
   }
 }

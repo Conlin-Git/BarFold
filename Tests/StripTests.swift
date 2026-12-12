@@ -1,0 +1,176 @@
+import AppKit
+import SwiftUI
+
+@MainActor struct StripTests {
+  // No status items, global key registrations, posted events or visible windows.
+  private static func item(_ id: String, x: CGFloat, pid: Int32 = 100) -> Item {
+    Item(id: id, name: id, pid: pid, bundle: "org.example.\(id)",
+      frame: CGRect(x: x, y: 0, width: 24, height: 22), stable: true, movable: true, unique: true)
+  }
+
+  static func run() async {
+    let marker = CGRect(x: -250, y: 0, width: 16, height: 24)
+    let folded = item("one", x: -180)
+    let hidden = item("two", x: -300)
+    let pinned = item("three", x: 700)
+    let group = [folded, hidden, pinned]
+    var layout = Layout()
+    layout.registerCollapsed(group, left: marker)
+    precondition(layout.strip(group) == [folded])
+    precondition(layout.activationZone(for: hidden, shortcut: false) == nil)
+    precondition(layout.activationZone(for: pinned, shortcut: false) == nil)
+    precondition(layout.activationZone(for: folded, shortcut: false) == .folded)
+    for (icon, zone) in zip(group, [Zone.folded, .hidden, .pinned]) {
+      precondition(layout.activationZone(for: icon, shortcut: true) == zone)
+    }
+    let relaunched = item(folded.id, x: -360, pid: 101)
+    layout.registerCollapsed([relaunched], left: marker)
+    precondition(layout.rules.map(\.id) == group.map(\.id))
+    precondition(layout.strip([relaunched, hidden, pinned]).isEmpty)
+    precondition(layout.activationZone(for: relaunched, shortcut: false) == nil)
+    print("PASS · 应用重启后按实际位置更新分区，保留排序，拒绝过期浮条点击")
+
+    let context = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8,
+      bytesPerRow: 128, space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+    let image = context.makeImage()!
+    let values = [folded.id: image]
+    let owner = Coordinator()
+    owner.strip.moveFocus(-1)
+    precondition(owner.strip.focused == -1)
+    owner.strip.items = [folded]
+    owner.strip.moveFocus(1)
+    owner.strip.moveFocus(1)
+    precondition(owner.strip.focused == 0)
+    owner.applyStripImages(values, from: [folded], scale: 2)
+    guard let saved = owner.images[folded.id] else { preconditionFailure("快照未写入") }
+    owner.applyStripImages(values, from: [folded], scale: 2)
+    precondition(owner.images[folded.id] === saved)
+    owner.images = [:]
+    for items in [[], [relaunched]] {
+      owner.strip.items = items
+      owner.applyStripImages(values, from: [folded], scale: 2)
+      precondition(owner.images.isEmpty && owner.strip.images.isEmpty)
+    }
+    print("PASS · 空浮条方向键、相同快照复用、应用退出和重启后拒绝旧图")
+
+    testMenuMonitoring(owner)
+
+    let hub = ShortcutHub()
+    var invoked = [String]()
+    hub.start { _ in preconditionFailure("重复启动仍使用旧回调") }
+    hub.start { invoked.append($0) }
+    precondition(hub.conflict.isEmpty)
+    let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+      modifierFlags: [.command, .option], timestamp: 0, windowNumber: 0, context: nil,
+      characters: "j", charactersIgnoringModifiers: "j", isARepeat: false, keyCode: 38)!
+    let combo = Shortcut(event)!
+    precondition(combo.label == "⌥⌘J")
+    hub.bind("first", combo, save: false)
+    hub.beginRecording("second") { hub.bind("second", $0, save: false) }
+    hub.receive("first")
+    precondition(!hub.conflict.isEmpty && hub.keys["second"] == nil && invoked.isEmpty)
+    hub.endRecording("first")
+    precondition(hub.recordingID == "second")
+    hub.endRecording("second")
+    hub.receive("first")
+    precondition(invoked == ["first"])
+    hub.beginRecording("second") { _ in preconditionFailure("停用后仍在录制") }
+    hub.stop()
+    hub.receive("first")
+    precondition(hub.recordingID == nil && invoked == ["first"])
+    testRecorderWindow(hub)
+    print("PASS · 快捷键录制期间识别冲突、不激活应用，重复启动和停用正确清理回调")
+
+    let count = 32
+    let references = (0..<count).map { n in
+      autoreleasepool {
+        let model = Coordinator()
+        model.images[folded.id] = NSImage(cgImage: image, size: NSSize(width: 16, height: 16))
+        model.prepareStrip(n.isMultiple(of: 2) ? [] : [folded])
+        let first = model.panel
+        model.prepareStrip([folded])
+        precondition(model.panel != nil && first === model.panel && first?.isVisible == false)
+        model.panel?.contentView?.layoutSubtreeIfNeeded()
+        return Lifetime(model)
+      }
+    }
+    for _ in 0..<10 where references.contains(where: { !$0.released }) {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    precondition(references.allSatisfy(\.released), "浮条仍持有协调器、面板、内容或快照")
+    print("PASS · \(count) 轮隐藏浮条创建和复用，协调器、面板、内容、快照均释放")
+  }
+
+  private static func testRecorderWindow(_ hub: ShortcutHub) {
+    func recordButton(_ view: NSView) -> NSButton? {
+      if let button = view as? NSButton, button.title == "录制快捷键" { return button }
+      return view.subviews.lazy.compactMap { recordButton($0) }.first
+    }
+    let panel = NSPanel(
+      contentRect: CGRect(x: 0, y: 0, width: 180, height: 36),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: HotKeyControl(hub: hub, id: "second"))
+    panel.contentView = host
+    host.layoutSubtreeIfNeeded()
+    guard let button = recordButton(host) else { preconditionFailure("未生成录制按钮") }
+    func start() {
+      precondition(button.sendAction(button.action, to: button.target))
+      precondition(hub.recordingID == "second" && !panel.isVisible)
+    }
+    start()
+    let escape = NSEvent.keyEvent(with: .keyDown, location: .zero,
+      modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+      characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+    button.keyDown(with: escape)
+    precondition(hub.recordingID == nil && hub.keys["second"] == nil)
+    start()
+    NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: panel)
+    precondition(hub.recordingID == nil)
+    start()
+    panel.contentView = nil
+    precondition(hub.recordingID == nil)
+  }
+
+  private static func testMenuMonitoring(_ owner: Coordinator) {
+    let domain = UserDefaults.argumentDomain
+    let original = owner.defaults.volatileDomain(forName: domain)
+    func replace(_ values: [String: Any]) {
+      owner.defaults.removeVolatileDomain(forName: domain)
+      owner.defaults.setVolatileDomain(values, forName: domain)
+    }
+    defer { replace(original) }
+    replace(["autoRehide": true, "normal": false])
+    owner.state = .interacting
+    precondition(owner.shouldMonitorActivation(owner.serial))
+    replace(["autoRehide": false, "normal": false])
+    precondition(!owner.shouldMonitorActivation(owner.serial - 1) && owner.menuFeedback.isEmpty)
+    precondition(!owner.shouldMonitorActivation(owner.serial))
+    precondition(owner.state == .interacting && owner.menuFeedback == "点击入口可收起图标")
+    owner.ax = true
+    let frame = CGRect(x: 100, y: 0, width: 24, height: 22)
+    owner.expandedBounds = Boundaries(
+      a: frame, b: frame.offsetBy(dx: 32, dy: 0), entry: frame.offsetBy(dx: 64, dy: 0))
+    owner.pendingApps[100] = ProcessInfoItem(pid: 100, bundle: "org.example", name: "Test")
+    owner.refreshMembership()
+    precondition(owner.membershipJob == nil && owner.pendingApps.count == 1)
+    owner.state = .paused
+    precondition(!owner.shouldMonitorActivation(owner.serial))
+    print("PASS · 关闭自动收起后终止轮询，待识别应用保留，过期任务和暂停状态不响应")
+  }
+
+  private struct Lifetime {
+    weak var model: Coordinator?
+    weak var panel: StripPanel?
+    weak var content: StripContent?
+    weak var image: NSImage?
+    @MainActor init(_ owner: Coordinator) {
+      model = owner
+      panel = owner.panel
+      content = owner.strip
+      image = owner.images.values.first
+    }
+    var released: Bool { model == nil && panel == nil && content == nil && image == nil }
+  }
+}

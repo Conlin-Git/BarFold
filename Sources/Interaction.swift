@@ -9,6 +9,48 @@ enum BarTrigger: String, CaseIterable, Identifiable {
 }
 
 struct Interaction {
+  static let pointerPoll: TimeInterval = 0.05
+  static let normalLeaveDelay: TimeInterval = 0.2
+  static let stripFade: TimeInterval = 0.15
+
+  static func stripOpacity(elapsed: TimeInterval) -> CGFloat {
+    min(1, max(0, 1 - elapsed / stripFade))
+  }
+
+  static func inMenuBar(_ point: CGPoint, screen: CGRect, height: CGFloat) -> Bool {
+    // AppKit can report the exact top edge, which CGRect.contains excludes.
+    point.x >= screen.minX && point.x < screen.maxX
+      && point.y <= screen.maxY && point.y >= screen.maxY - height
+  }
+
+  // A collapsed bar puts both groups off the left edge. Never infer membership
+  // in the visible strip if its boundary is still in transition.
+  static func collapsedZone(_ icon: CGRect, left: CGRect?) -> Zone {
+    guard icon.maxX <= 0 else { return .pinned }
+    guard let left, left.maxX <= 0, icon.minX >= left.maxX - 1 else { return .hidden }
+    return .folded
+  }
+  static func confirmMove(
+    _ source: Item, target: Item?, zone: Zone, in items: [Item],
+    bounds: Boundaries
+  ) -> Bool {
+    guard bounds.valid,
+      let moved = items.first(where: {
+        $0.id == source.id && $0.pid == source.pid && $0.unique
+      }), bounds.zone(moved.frame.midX) == zone
+    else { return false }
+    guard let target else { return true }
+    guard
+      let next = items.first(where: {
+        $0.id == target.id && $0.pid == target.pid && $0.unique
+      }), bounds.zone(next.frame.midX) == zone
+    else { return false }
+    let sorted = items.sorted { $0.frame.midX < $1.frame.midX }
+    guard let src = sorted.firstIndex(of: moved), let dst = sorted.firstIndex(of: next) else {
+      return false
+    }
+    return src - dst == (source.frame.midX < target.frame.midX ? 1 : -1)
+  }
   static func delay(_ seconds: Double) -> Double {
     seconds < 5 || !seconds.isFinite ? 15 : min(60, seconds.rounded())
   }
@@ -20,6 +62,13 @@ struct Interaction {
   }
   static func blank(_ point: CGPoint, on band: CGRect, excluding regions: [CGRect]) -> Bool {
     band.contains(point) && !regions.contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
+  }
+  static func titleRegion(on band: CGRect, menuWidth: CGFloat?) -> CGRect {
+    // AX describes the active menu bar. Its global x coordinate is not the
+    // width to exclude on a different display (which may have a negative x).
+    let fallback = min(600, band.width * 0.46)
+    let width = menuWidth.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? fallback
+    return CGRect(x: band.minX, y: band.minY, width: min(band.width, max(72, width)), height: band.height)
   }
   // The accessibility frame may omit the horizontal padding of the status window.
   static func matchesIcon(_ frame: CGRect, _ window: CGRect) -> Bool {
@@ -48,22 +97,36 @@ struct Interaction {
 struct Dwell {
   private var start: TimeInterval?
   private var latched = false
+  private var anchor: CGPoint?
   mutating func reset() {
     start = nil
+    anchor = nil
     latched = false
   }
   mutating func suppress() {
     start = nil
+    anchor = nil
     latched = true
   }
-  mutating func fire(_ eligible: Bool, now: TimeInterval, interval: TimeInterval?) -> Bool {
+  func remaining(at now: TimeInterval, interval: TimeInterval) -> TimeInterval? {
+    start.map { max(0, $0 + interval - now) }
+  }
+  mutating func fire(
+    _ eligible: Bool, now: TimeInterval, interval: TimeInterval?, point: CGPoint? = nil,
+    idle: TimeInterval = 0
+  ) -> Bool {
     guard eligible, let interval else {
       reset()
       return false
     }
     guard !latched else { return false }
-    guard let start else {
-      self.start = now
+    // Dwell starts when the pointer settles. Travelling across an empty bar
+    // must not open it. Moving after a manual dismissal keeps the latch intact.
+    guard let start, anchor == point else {
+      anchor = point
+      // Credit only movement observed within this polling interval. Stale
+      // timestamps after a mode change must never bypass the dwell threshold.
+      self.start = now - ((0...Interaction.pointerPoll).contains(idle) ? idle : 0)
       return false
     }
     if now - start + 0.00001 >= interval {

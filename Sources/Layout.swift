@@ -17,6 +17,52 @@ struct Item: Identifiable, Sendable, Equatable {
   let stable: Bool
   let movable: Bool
   let unique: Bool
+  private var systemModule: Substring? {
+    guard bundle == "com.apple.controlcenter" || bundle == "com.apple.systemuiserver",
+      let separator = id.firstIndex(of: "#")
+    else { return nil }
+    return id[id.index(after: separator)...].lowercased().split(separator: ".").last
+  }
+  var requiresAXPress: Bool {
+    bundle == "com.apple.systemuiserver" && systemModule == "siri"
+  }
+  var isSystemIndicator: Bool {
+    switch systemModule {
+    case "audiovideo", "clock", "controlcenter", "notificationcenter": return true
+    case "siri": return !requiresAXPress
+    default: return false
+    }
+  }
+
+  // The index in AXExtrasMenuBar changes as Control Center modules appear and disappear.
+  static func displayName(bundle: String, identifier: String, fallback: String) -> String {
+    if bundle == "com.apple.TextInputMenuAgent" { return "输入法" }
+    if bundle == "com.apple.Spotlight" { return "聚焦" }
+    guard bundle == "com.apple.controlcenter" || bundle == "com.apple.systemuiserver" else {
+      return fallback
+    }
+    let names = [
+      "wifi": "Wi-Fi", "battery": "电池", "clock": "日期与时间", "controlcenter": "控制中心",
+      "audiovideo": "音视频控制", "siri": "Siri", "bluetooth": "蓝牙", "sound": "声音",
+      "display": "显示器", "focusmode": "专注模式", "screenmirroring": "屏幕镜像",
+      "nowplaying": "正在播放", "airdrop": "隔空投送", "timemachine": "时间机器",
+      "spotlight": "聚焦", "user": "快速用户切换", "vpn": "VPN", "accessibility": "辅助功能",
+    ]
+    return names[identifier.lowercased().components(separatedBy: ".").last ?? ""] ?? fallback
+  }
+
+  static func canMove(bundle: String, identifier: String, unique: Bool) -> Bool {
+    guard unique else { return false }
+    if !bundle.hasPrefix("com.apple.") { return true }
+    if ["com.apple.TextInputMenuAgent", "com.apple.Spotlight"].contains(bundle) { return true }
+    guard bundle == "com.apple.controlcenter", identifier.hasPrefix("com.apple.menuextra.")
+    else { return false }
+    return [
+      "wifi", "battery", "bluetooth", "sound", "display", "focusmode", "screenmirroring",
+      "nowplaying", "airdrop", "timemachine", "user", "vpn", "accessibility",
+    ]
+    .contains(identifier.components(separatedBy: ".").last ?? "")
+  }
 }
 
 struct Boundaries: Sendable {
@@ -30,45 +76,79 @@ struct Boundaries: Sendable {
   func zone(_ x: CGFloat) -> Zone {
     x < a.minX ? .hidden : (x < b.minX ? .folded : .pinned)
   }
+  func matches(_ other: Self) -> Bool {
+    valid && other.valid && Geometry.reliableMatch(a, other.a)
+      && Geometry.reliableMatch(b, other.b) && Geometry.reliableMatch(entry, other.entry)
+  }
 }
 
-struct Rule: Identifiable, Codable, Equatable {
+struct Rule: Identifiable, Codable, Equatable, Sendable {
   var id: String
   var name: String
   var zone: Zone
 }
 
-struct Layout: Codable, Equatable {
+struct Layout: Codable, Equatable, Sendable {
   var schema = 1
   var rules: [Rule] = []
+  // A stable name can be reused by a relaunched process. Never carry a cached
+  // image across a PID change or infer the identity of an indexed session item.
+  static func reusableIcons(previous: [Item], current: [Item]) -> Set<String> {
+    let owners = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    return Set(current.compactMap { item in
+      guard item.unique, let owner = owners[item.id], owner.unique, owner.pid == item.pid,
+        owner.bundle == item.bundle
+      else { return nil }
+      return item.id
+    })
+  }
   mutating func register(_ items: [Item], bounds: Boundaries, manual: Bool) {
     let live = Set(items.map(\.id))
     rules.removeAll { $0.id.hasPrefix("session:") && !live.contains($0.id) }
+    var indices = Dictionary(uniqueKeysWithValues: rules.indices.map { (rules[$0].id, $0) })
     for item in items.sorted(by: { $0.frame.minX < $1.frame.minX }) {
       let physical = bounds.zone(item.frame.midX)
-      if let i = rules.firstIndex(where: { $0.id == item.id }) {
+      if let i = indices[item.id] {
+        rules[i].name = item.name
         if manual { rules[i].zone = physical }
       } else {
+        indices[item.id] = rules.count
         rules.append(Rule(id: item.id, name: item.name, zone: physical))
       }
     }
   }
-  mutating func reorder(_ source: String, before target: String) {
+  mutating func move(_ source: String, onto target: String) {
     guard source != target, let i = rules.firstIndex(where: { $0.id == source }),
       let j = rules.firstIndex(where: { $0.id == target })
     else { return }
     let value = rules.remove(at: i)
     rules.insert(value, at: j)
   }
+  mutating func resetOrder(_ items: [Item]) {
+    var indexed = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
+    let visible = items.sorted { $0.frame.minX < $1.frame.minX }.compactMap { item in
+      indexed.removeValue(forKey: item.id)
+    }
+    rules = visible + rules.filter { indexed[$0.id] != nil }
+  }
   func ordered(_ items: [Item], in zone: Zone) -> [Item] {
-    rules.filter { $0.zone == zone }.compactMap { rule in items.first { $0.id == rule.id } }
+    let live = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    return rules.compactMap { $0.zone == zone ? live[$0.id] : nil }
+  }
+  func strip(_ items: [Item]) -> [Item] {
+    ordered(items, in: .folded).filter { !$0.isSystemIndicator }
+  }
+  var persisted: Self {
+    var saved = self
+    saved.rules.removeAll { $0.id.hasPrefix("session:") }
+    return saved
   }
   func save(_ url: URL) throws {
     let fm = FileManager.default
     try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    var saved = self
-    saved.rules.removeAll { $0.id.hasPrefix("session:") }
-    if let old = try? Data(contentsOf: url), (try? Layout.decode(old)) != nil {
+    let saved = persisted
+    if let old = try? Data(contentsOf: url), let previous = try? Layout.decode(old) {
+      if previous == saved { return }
       try old.write(to: url.appendingPathExtension("bak"), options: .atomic)
     }
     try JSONEncoder().encode(saved).write(to: url, options: .atomic)
@@ -88,12 +168,20 @@ struct Layout: Codable, Equatable {
 }
 
 enum Geometry {
+  static let stripHeight: CGFloat = 36
+  static let stripControls: CGFloat = 70
+  static func cellWidth(_ axWidth: CGFloat, gap: CGFloat) -> CGFloat {
+    // AX returns either the button's content rect or the whole padded status window.
+    let native = axWidth < 32 ? axWidth + 14 : axWidth - 2
+    let spacing: CGFloat = gap == 0 || gap == 10 ? gap : 4
+    return max(28, min(320, native + spacing - 4))
+  }
   static func anchor(
     screen: CGRect, pointer: CGPoint, height: CGFloat, width: CGFloat, top: CGFloat
   ) -> CGRect {
-    let w = min(width, screen.width - 20)
-    let x = min(max(screen.minX + 10, pointer.x - w / 2), screen.maxX - 10 - w)
-    return CGRect(x: x, y: screen.maxY - top - 4 - height, width: w, height: height)
+    let w = min(width, screen.width)
+    let x = min(max(screen.minX, pointer.x - w / 2), screen.maxX - w)
+    return CGRect(x: x.rounded(), y: screen.maxY - top - height, width: w, height: height)
   }
   static func reliableMatch(_ expected: CGRect, _ current: CGRect) -> Bool {
     !expected.isEmpty && abs(current.midX - expected.midX) < 2
