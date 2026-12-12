@@ -156,7 +156,7 @@ struct Preferences: View {
               Text(model.menuFeedback).font(.caption)
             }
             Spacer()
-            if model.state != .paused && model.page < 2 {
+            if model.state != .paused && model.page < 2 && !model.aggregationPending {
               let open =
                 model.state == .floating || model.state == .normal || model.state == .interacting
               let expanded = model.state == .expanded
@@ -209,7 +209,7 @@ struct Preferences: View {
       Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 73, height: 73)
         .padding(.top, 89)
       Text("BarFold  \(model.version)").font(.system(size: 13, weight: .medium)).frame(height: 30)
-      Text(model.state == .paused ? "已暂停管理" : (model.entryObstructed ? "等待入口恢复" : "菜单栏管理中"))
+      Text(model.managementStatus)
         .font(.system(size: 13, weight: .semibold)).frame(height: 38)
       Button(model.state == .paused ? "恢复管理" : "暂停管理") { model.pause() }
         .buttonStyle(SettingsAction()).disabled(!model.supported || model.moving)
@@ -317,8 +317,9 @@ private struct ExtraOptions: View {
       Text("更多设置").font(.headline)
       Toggle("布局中显示应用名称", isOn: $showItemNames)
       Toggle("普通模式左键点击图标显示菜单", isOn: $leftMenu)
+        .onChange(of: leftMenu) { model.updateSymbol() }
       Toggle("聚合模式工具条始终显示", isOn: Binding(get: { keep }, set: model.setPinned)).disabled(
-        model.ordinary || model.moving || model.state == .paused)
+        model.ordinary || !model.ax || model.moving || model.state == .paused)
       Toggle("操作图标后自动收起", isOn: $autoRehide)
         .disabled(model.ordinary)
         .help("关闭后，操作完图标请点击菜单栏中的 BarFold 入口手动收起。")
@@ -407,6 +408,10 @@ private struct PermissionCards: View {
           screen ? "用于获取菜单栏图标快照。快照只留在内存中，不录音。关闭权限后使用应用图标。" : "用于识别菜单栏图标并打开对应菜单。只有更改分组或排序时才会尝试拖动图标。"
         )
         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        if !screen && !granted {
+          Text("如果开关已打开但仍未生效，请在系统设置中移除旧条目，再添加“应用程序”中的 BarFold。")
+            .font(.callout).fixedSize(horizontal: false, vertical: true)
+        }
       }
     }
     HStack {
@@ -474,12 +479,17 @@ private struct GeneralSettings: View {
           .toggleStyle(.checkbox).offset(x: 186, y: 30)
         caption("模式选择", y: 78)
         SettingsRadios(titles: ["聚合模式", "普通模式"], spacing: 31, selection: normal ? 1 : 0) { index in
-          normal = index == 1
+          model.selectMode(normal: index == 1)
         }.frame(width: 340, height: 51).disabled(model.moving || !model.supported).offset(
           x: 186, y: 68
         )
-        .onChange(of: normal) { model.switchMode() }
-        hint("*右键点击 BarFold 图标会显示菜单", y: 91)
+        if model.aggregationPending && model.supported {
+          Button("授权辅助功能") { model.request(false) }
+            .buttonStyle(.borderedProminent).controlSize(.small).offset(x: 300, y: 66)
+          hint("授权后自动启用聚合，当前保留原图标。", y: 91)
+        } else {
+          hint("*右键点击 BarFold 图标会显示菜单", y: 91)
+        }
         hint("*光标进入系统菜单栏空白处停留 0.2 秒显示隐藏图标", y: 123)
         caption("菜单栏图标间隙", y: 165)
         spacingMenu.offset(x: 185, y: 154)
@@ -514,8 +524,8 @@ private struct GeneralSettings: View {
           hint("透明背景的黑白图标随菜单栏变色，彩色图片保留原色。", x: 185, y: 218)
         }.disabled(normal || !model.supported).opacity(normal ? 0.71 : 1)
       }
-      if !normal && !model.ax && model.supported {
-        Button("聚合模式需要辅助功能。前往权限设置 ›") { model.navigate(2) }
+      if model.aggregationPending && model.supported {
+        Button("已授权仍未生效？查看权限设置 ›") { model.navigate(2) }
           .buttonStyle(.link).padding(.top, 12)
       }
     }.font(.system(size: 13, weight: .medium)).padding(.top, 53)

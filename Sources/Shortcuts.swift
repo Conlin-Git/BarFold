@@ -6,6 +6,13 @@ struct Shortcut: Codable, Equatable {
   let code: UInt32
   let modifiers: UInt32
   let label: String
+  // Codable bypasses the event initializer. A damaged preference must not
+  // register a plain character or a Shift-only combination system-wide.
+  var canRegister: Bool {
+    let base = UInt32(controlKey | cmdKey | optionKey)
+    return modifiers & base != 0 && modifiers & ~(base | UInt32(shiftKey)) == 0
+      && code <= UInt16.max && !label.isEmpty
+  }
   init?(_ event: NSEvent) {
     let flags = event.modifierFlags
     guard !flags.intersection([.control, .command, .option]).isEmpty,
@@ -65,7 +72,7 @@ struct Shortcut: Codable, Equatable {
     if let bytes = UserDefaults.standard.data(forKey: "shortcuts"),
       let entries = try? JSONDecoder().decode([String: Shortcut].self, from: bytes)
     {
-      keys = entries.filter { !$0.key.hasPrefix("session:") }
+      keys = entries.filter { !$0.key.hasPrefix("session:") && $0.value.canRegister }
     }
   }
   // Carbon delivers an existing binding before NSButton.keyDown. Route it
@@ -98,6 +105,10 @@ struct Shortcut: Codable, Equatable {
   }
   func bind(_ id: String, _ combo: Shortcut?, save: Bool = true) {
     if save { conflict = "" }
+    if let combo, !combo.canRegister {
+      conflict = "请使用带有 ⌃、⌥ 或 ⌘ 的组合键。"
+      return
+    }
     if let combo, registered[id] != nil, keys[id]?.code == combo.code,
       keys[id]?.modifiers == combo.modifiers
     {
@@ -257,7 +268,7 @@ private final class RecordButton: NSButton {
 extension Coordinator {
   func syncShortcuts() {
     var targets = Set<String>()
-    if supported && state != .paused && !entryObstructed {
+    if supported && state != .paused && !entryObstructed && !aggregationPending {
       targets.insert("global")
       if !ordinary {
         targets.formUnion(items.filter { $0.unique && !$0.isSystemIndicator }.map(\.id))
@@ -266,9 +277,12 @@ extension Coordinator {
     shortcuts.enable(targets)
   }
   func useShortcut(_ id: String) {
-    guard supported, state != .paused, !moving, !busy, !menuOpen, !entryObstructed else {
+    guard supported, state != .paused, !moving, !menuOpen, !entryObstructed,
+      !aggregationPending else {
       return
     }
+    if id == "global", queueRevealDuringScan(shortcut: true) { return }
+    guard !busy else { return }
     if id == "global" {
       if state == .closed {
         reveal()

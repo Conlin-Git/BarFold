@@ -2,6 +2,14 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
+private extension Boundaries {
+  // A and the folded icons are offscreen. B spans the left edge.
+  var collapsed: Bool {
+    valid && !a.isEmpty && !b.isEmpty && !entry.isEmpty
+      && a.maxX <= 0 && b.minX < 0 && b.maxX > 0
+  }
+}
+
 extension Layout {
   func activationZone(for item: Item, shortcut: Bool) -> Zone? {
     guard !item.isSystemIndicator, let zone = rules.first(where: { $0.id == item.id })?.zone,
@@ -11,9 +19,20 @@ extension Layout {
 
   // The app may have been moved or relaunched since a rule was last saved.
   // Keep the user's strip order, but use the current physical section.
-  mutating func registerCollapsed(_ additions: [Item], left: CGRect?) {
-    for item in additions {
-      let zone = Interaction.collapsedZone(item.frame, left: left)
+  mutating func registerCollapsed(_ additions: [Item], before: Boundaries, after: Boundaries)
+    -> [Item]
+  {
+    // A transitional marker or an icon overlapping a marker cannot prove a zone.
+    guard before.collapsed, after.collapsed, before.matches(after) else { return [] }
+    let confirmed = additions.filter { item in
+      let frame = item.frame
+      guard item.unique, !frame.isEmpty, abs(frame.midY - after.entry.midY) < 8,
+        !frame.intersects(after.entry) else { return false }
+      return frame.maxX <= after.a.minX + 1 || frame.minX >= after.b.maxX - 1
+        || (frame.minX >= after.a.maxX - 1 && frame.maxX <= after.b.minX + 1)
+    }
+    for item in confirmed {
+      let zone = Interaction.collapsedZone(item.frame, left: after.a)
       let rule = Rule(id: item.id, name: item.name, zone: zone)
       if let i = rules.firstIndex(where: { $0.id == item.id }) {
         rules[i] = rule
@@ -21,7 +40,12 @@ extension Layout {
         rules.append(rule)
       }
     }
+    return confirmed
   }
+}
+
+private extension Discovery {
+  func stripAccessGranted() -> Bool { AXIsProcessTrusted() }
 }
 
 @MainActor final class StripContent: ObservableObject {
@@ -109,7 +133,7 @@ final class StripPanel: NSPanel {
 
 extension Coordinator {
   func testEntry() {
-    guard !moving && !busy else { return }
+    guard !moving && !busy && !aggregationPending else { return }
     guard !entryObstructed else { return }
     if state == .expanded {
       guard let markers = bounds() else {
@@ -135,12 +159,10 @@ extension Coordinator {
     }
   }
   func reveal(hover: Bool = false) {
-    guard state == .closed, !entryObstructed else { return }
+    guard state == .closed, !entryObstructed, !aggregationPending else { return }
     if !ordinary {
-      guard AXIsProcessTrusted() else {
-        updatePermissions()
-        return
-      }
+      // Present the cached UI first. The refresh job rechecks permissions
+      // off the main actor. Activation independently verifies its target.
       showStrip(layout.strip(items), hover: hover)
     } else {
       cancelJobs()
@@ -148,19 +170,7 @@ extension Coordinator {
       updateSymbol()
       // Unfold only the section between A and B, including in ordinary mode.
       widen(a)
-      // Hiding this native spacer lets macOS animate the remaining status items.
-      // AppKit removes its saved position on hide. Restore it before reinsertion.
-      if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-        let name = b.autosaveName,
-        let offset = defaults.object(forKey: "NSStatusItem Preferred Position " + name)
-          as? NSNumber,
-        offset.doubleValue.isFinite, offset.doubleValue > 0
-      {
-        b.isVisible = false
-        defaults.set(offset, forKey: "NSStatusItem Preferred Position " + name)
-      } else {
-        narrow(b)
-      }
+      narrow(b)
       verifyEntry()
     }
   }
@@ -215,37 +225,63 @@ extension Coordinator {
     if panel?.frame != rect { panel?.setFrame(rect, display: false) }
   }
 
+  // Read the actual collapsed windows in the same coordinates as AX. Saved
+  // offsets describe an expanded bar and cannot verify current membership.
+  private func collapsedMarkers() -> Boundaries? {
+    guard NSMenu.menuBarVisible(), let primary = NSScreen.screens.first,
+      let left = a?.button?.window?.frame, let right = b?.button?.window?.frame,
+      let trigger = entry?.button?.window?.frame, primary.frame.intersects(trigger)
+    else { return nil }
+    func frame(_ rect: CGRect) -> CGRect {
+      CGRect(x: rect.minX, y: primary.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
+    }
+    let markers = Boundaries(a: frame(left), b: frame(right), entry: frame(trigger))
+    return markers.collapsed ? markers : nil
+  }
+
   // A newly launched app can publish its menu extra well after the process starts.
   // Read its offscreen AX position without temporarily unfolding the entire bar.
   func refreshMembership() {
-    guard ax, !ordinary, let markers = expandedBounds else { return }
+    guard ax, !ordinary, expandedBounds != nil else { return }
     membershipJob?.cancel()
     // During an interaction the markers are temporary. Resume from the
     // coordinator's transition to .closed, including after manual dismissal.
     guard state == .closed || state == .floating else { return }
     membershipJob = Task { [weak self] in
+      var stable = false
       for wait in [700, 1800] {
         try? await Task.sleep(for: .milliseconds(wait))
         guard let self, !Task.isCancelled, !ordinary, !pendingApps.isEmpty,
           state == .closed || state == .floating else { return }
-        let fresh = await discovery.scan(Array(pendingApps.values), y: markers.entry.midY)
-        guard !Task.isCancelled, !ordinary, state == .closed || state == .floating else { return }
-        let left = a.button?.window?.frame
+        stable = false
+        guard let before = collapsedMarkers() else { continue }
+        let fresh = await discovery.scan(Array(pendingApps.values), y: before.entry.midY)
+        guard !Task.isCancelled, !ordinary, !aggregationPending,
+          state == .closed || state == .floating else { return }
+        guard AXIsProcessTrusted() else {
+          updatePermissions(checkLogin: false)
+          return
+        }
+        guard let after = collapsedMarkers(), before.matches(after) else { continue }
+        stable = true
+        let live = Set(ProcessInfoItem.targets(fresh).map(\.pid))
         var known = Set(items.map(\.id))
         let additions = fresh.filter {
-          $0.unique && pendingApps[$0.pid]?.bundle == $0.bundle && known.insert($0.id).inserted
+          live.contains($0.pid) && pendingApps[$0.pid]?.bundle == $0.bundle
+            && known.insert($0.id).inserted
         }
         guard !additions.isEmpty else { continue }
-        items += additions
         var next = layout
-        next.registerCollapsed(additions, left: left)
+        let confirmed = next.registerCollapsed(additions, before: before, after: after)
+        guard !confirmed.isEmpty else { continue }
+        items += confirmed
         if layout != next {
           layout = next
           save()
         }
         refreshVisibleStrip()
       }
-      if !Task.isCancelled { self?.pendingApps.removeAll() }
+      if stable && !Task.isCancelled { self?.pendingApps.removeAll() }
     }
   }
   func refreshVisibleStrip() {
@@ -291,12 +327,20 @@ extension Coordinator {
       metrics = "已更新 \(item.name) · \(images.count) 个快照"
     }
   }
-  private func refreshStripImages(_ targets: [Item]) {
+  func refreshStripImages(_ targets: [Item]) {
     snapshotJob?.cancel()
-    guard capture && ax && !targets.isEmpty else { return }
-    let scale = entry.button?.window?.backingScaleFactor ?? 2
+    guard ax else { return }
     let ticket = serial
     snapshotJob = Task { [weak self, discovery] in
+      guard !Task.isCancelled else { return }
+      let trusted = await discovery.stripAccessGranted()
+      guard !Task.isCancelled, self?.serial == ticket, self?.state == .floating else { return }
+      guard trusted else {
+        self?.updatePermissions(checkLogin: false)
+        return
+      }
+      guard self?.capture == true, !targets.isEmpty else { return }
+      let scale = self?.entry?.button?.window?.backingScaleFactor ?? 2
       let ids = Set(targets.map(\.id))
       // Quick glances use the cached icons without waking ScreenCaptureKit.
       try? await Task.sleep(for: .milliseconds(280))
@@ -308,7 +352,7 @@ extension Coordinator {
         let values = await Snapshots.collect(fresh, scale: scale, discovery: discovery)
         guard !Task.isCancelled, self?.serial == ticket, self?.state == .floating else { return }
         guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
-          self?.updatePermissions()
+          self?.updatePermissions(checkLogin: false)
           return
         }
         self?.applyStripImages(values, from: fresh, scale: scale)
@@ -338,7 +382,7 @@ extension Coordinator {
   }
   func activate(_ item: Item, shortcut: Bool = false, secondary: Bool = false) {
     guard state == .floating || shortcut, !shortcut || item.unique, state != .paused,
-      !ordinary, !moving, !busy, !entryObstructed,
+      !ordinary, !aggregationPending, !moving, !busy, !entryObstructed,
       items.contains(item), let zone = layout.activationZone(for: item, shortcut: shortcut)
     else { return }
     guard AXIsProcessTrusted() else {
@@ -365,7 +409,7 @@ extension Coordinator {
       return
     }
     let ticket = serial
-    actionJob = Task { [weak self, discovery, menuProbe] in
+    actionJob = Task { [weak self, discovery] in
       var resolved: Item?
       for ms in [45, 65, 110, 160, 220] {
         try? await Task.sleep(for: .milliseconds(ms))
@@ -456,6 +500,9 @@ extension Coordinator {
           let status = "菜单已关闭，\(Int(timeout)) 秒后收起"
           if menuFeedback != status { menuFeedback = status }
         case .done:
+          let idle = await menuInteractionIdle()
+          guard shouldMonitorActivation(ticket) else { return }
+          guard idle else { continue }
           collapse()
           return
         }
@@ -475,14 +522,9 @@ extension Coordinator {
             return
           }
           let now = ProcessInfo.processInfo.systemUptime
-          let tracking: Bool
-          if let band = self?.menuBand {
-            tracking = await menuProbe.trackingMenu(near: band)
-          } else {
-            tracking = false
-          }
+          let idle = await self?.menuInteractionIdle()
           guard let self, shouldMonitorActivation(ticket) else { return }
-          if NSEvent.pressedMouseButtons != 0 || tracking {
+          if idle != true {
             quietSince = now
           } else if now - quietSince >= timeout {
             collapse()
@@ -492,8 +534,16 @@ extension Coordinator {
       }
     }
   }
+  // A different menu may have opened during this icon's countdown.
+  // Check once at expiry and revalidate the job after the asynchronous probe.
+  func menuInteractionIdle() async -> Bool {
+    guard !menuOpen, NSEvent.pressedMouseButtons == 0 else { return false }
+    if let band = menuBand, await menuProbe.trackingMenu(near: band) { return false }
+    return !menuOpen && NSEvent.pressedMouseButtons == 0
+  }
   func shouldMonitorActivation(_ ticket: Int) -> Bool {
-    guard serial == ticket, !Task.isCancelled, state == .interacting else { return false }
+    guard serial == ticket, !Task.isCancelled, state == .interacting,
+      !aggregationPending else { return false }
     guard autoRehide else {
       menuFeedback = "点击入口可收起图标"
       entry?.button?.toolTip = menuFeedback
@@ -511,7 +561,7 @@ extension Coordinator {
     guard let timer else { return }
     let hover = state == .closed && Interaction.hoverTime(normal: ordinary, trigger: trigger) != nil
     let watch =
-      supported
+      supported && !aggregationPending
       && (hover || state == .normal || (state == .floating && dismissStripOnExit && !persistent))
     timer.tolerance = 0.008
     timer.fireDate = watch ? Date(timeIntervalSinceNow: Interaction.pointerPoll) : .distantFuture
@@ -522,8 +572,15 @@ extension Coordinator {
     guard let timer, remaining > 0, remaining < timer.timeInterval else { return }
     timer.fireDate = Date(timeIntervalSinceNow: remaining)
   }
+  // The panel is reused when hidden. Its last frame must never cancel
+  // the four-second keyboard preview in ordinary mode.
+  var visibleStripFrame: CGRect? {
+    guard state == .floating, let panel, panel.isVisible else { return nil }
+    return panel.frame
+  }
   func tick() {
-    guard supported, !menuOpen, !moving, state == .closed || state == .floating || state == .normal
+    guard supported, !menuOpen, !moving, !aggregationPending,
+      state == .closed || state == .floating || state == .normal
     else { return }
     let now = ProcessInfo.processInfo.systemUptime
     let mouse = NSEvent.mouseLocation
@@ -561,13 +618,14 @@ extension Coordinator {
       return
     }
     if state == .floating && (persistent || !dismissStripOnExit) { return }
+    let stripFrame = visibleStripFrame
     if let limit = visibleUntil,
-      Date() < limit && screen == nil && panel?.frame.contains(mouse) != true
+      Date() < limit && screen == nil && stripFrame?.contains(mouse) != true
     {
       return
     }
     visibleUntil = nil
-    let inside = state == .floating && panel?.frame.insetBy(dx: -5, dy: -8).contains(mouse) == true
+    let inside = stripFrame?.insetBy(dx: -5, dy: -8).contains(mouse) == true
     if screen != nil || inside || NSEvent.pressedMouseButtons != 0 {
       outsideSince = nil
       return

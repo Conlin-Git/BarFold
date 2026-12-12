@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 @MainActor struct StripTests {
@@ -10,12 +11,15 @@ import SwiftUI
 
   static func run() async {
     let marker = CGRect(x: -250, y: 0, width: 16, height: 24)
+    let markers = Boundaries(a: marker, b: CGRect(x: -100, y: 0, width: 640, height: 24),
+      entry: CGRect(x: 600, y: 0, width: 24, height: 24))
     let folded = item("one", x: -180)
     let hidden = item("two", x: -300)
     let pinned = item("three", x: 700)
     let group = [folded, hidden, pinned]
     var layout = Layout()
-    layout.registerCollapsed(group, left: marker)
+    let registered = layout.registerCollapsed(group, before: markers, after: markers)
+    precondition(registered == group)
     precondition(layout.strip(group) == [folded])
     precondition(layout.activationZone(for: hidden, shortcut: false) == nil)
     precondition(layout.activationZone(for: pinned, shortcut: false) == nil)
@@ -24,7 +28,19 @@ import SwiftUI
       precondition(layout.activationZone(for: icon, shortcut: true) == zone)
     }
     let relaunched = item(folded.id, x: -360, pid: 101)
-    layout.registerCollapsed([relaunched], left: marker)
+    let stable = layout
+    let moved = Boundaries(a: marker.offsetBy(dx: 12, dy: 0), b: markers.b, entry: markers.entry)
+    let expanded = Boundaries(a: marker, b: CGRect(x: -100, y: 0, width: 24, height: 24),
+      entry: markers.entry)
+    for (before, after) in [(markers, moved), (expanded, expanded)] {
+      let ignored = layout.registerCollapsed([relaunched], before: before, after: after)
+      precondition(ignored.isEmpty && layout == stable)
+    }
+    let overlapping = [-252, 250, 600].map { item(folded.id, x: CGFloat($0), pid: 101) }
+    let ignored = layout.registerCollapsed(overlapping, before: markers, after: markers)
+    precondition(ignored.isEmpty && layout == stable)
+    let confirmed = layout.registerCollapsed([relaunched], before: markers, after: markers)
+    precondition(confirmed == [relaunched])
     precondition(layout.rules.map(\.id) == group.map(\.id))
     precondition(layout.strip([relaunched, hidden, pinned]).isEmpty)
     precondition(layout.activationZone(for: relaunched, shortcut: false) == nil)
@@ -55,6 +71,10 @@ import SwiftUI
     }
     print("PASS · 空浮条方向键、相同快照复用、应用退出和重启后拒绝旧图")
 
+    owner.menuOpen = true
+    let idle = await owner.menuInteractionIdle()
+    owner.menuOpen = false
+    precondition(!idle)
     testMenuMonitoring(owner)
 
     let hub = ShortcutHub()
@@ -66,8 +86,14 @@ import SwiftUI
       modifierFlags: [.command, .option], timestamp: 0, windowNumber: 0, context: nil,
       characters: "j", charactersIgnoringModifiers: "j", isARepeat: false, keyCode: 38)!
     let combo = Shortcut(event)!
-    precondition(combo.label == "⌥⌘J")
+    precondition(combo.label == "⌥⌘J" && combo.canRegister)
     hub.bind("first", combo, save: false)
+    for flags in [0, shiftKey] {
+      let payload = Data("{\"code\":0,\"modifiers\":\(flags),\"label\":\"A\"}".utf8)
+      let invalid = try! JSONDecoder().decode(Shortcut.self, from: payload)
+      hub.bind("first", invalid, save: false)
+      precondition(!invalid.canRegister && hub.keys["first"] == combo && !hub.conflict.isEmpty)
+    }
     hub.beginRecording("second") { hub.bind("second", $0, save: false) }
     hub.receive("first")
     precondition(!hub.conflict.isEmpty && hub.keys["second"] == nil && invoked.isEmpty)
@@ -142,13 +168,21 @@ import SwiftUI
     }
     defer { replace(original) }
     replace(["autoRehide": true, "normal": false])
+    owner.ax = false
+    owner.state = .floating
+    owner.testEntry()
+    owner.useShortcut("global")
+    precondition(owner.aggregationPending && owner.state == .floating)
+    owner.ax = true
+    owner.state = .normal
+    owner.prepareStrip([])
+    precondition(owner.panel?.isVisible == false && owner.visibleStripFrame == nil)
     owner.state = .interacting
     precondition(owner.shouldMonitorActivation(owner.serial))
     replace(["autoRehide": false, "normal": false])
     precondition(!owner.shouldMonitorActivation(owner.serial - 1) && owner.menuFeedback.isEmpty)
     precondition(!owner.shouldMonitorActivation(owner.serial))
     precondition(owner.state == .interacting && owner.menuFeedback == "点击入口可收起图标")
-    owner.ax = true
     let frame = CGRect(x: 100, y: 0, width: 24, height: 22)
     owner.expandedBounds = Boundaries(
       a: frame, b: frame.offsetBy(dx: 32, dy: 0), entry: frame.offsetBy(dx: 64, dy: 0))

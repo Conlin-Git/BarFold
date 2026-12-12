@@ -13,6 +13,8 @@ import SwiftUI
     defer { try? FileManager.default.removeItem(at: root) }
     try iconImport(root)
     await transitions()
+    modeAndAccess()
+    modeButtons()
     await StripTests.run()
     await settings(rounds: CommandLine.arguments.contains("--stress") ? 50 : 4)
     try await updates(root)
@@ -104,6 +106,124 @@ import SwiftUI
     print("PASS · 瞬时变化不触发保护，连续不可见时展开，位置恢复后重查布局")
   }
 
+  private static func modeAndAccess() {
+    let model = Coordinator()
+    guard model.supported else { return }
+    let prefs = model.defaults
+    let domain = UserDefaults.argumentDomain
+    let saved = prefs.volatileDomain(forName: domain)
+    func configure(normal: Bool, menu: Bool = false) {
+      prefs.removeVolatileDomain(forName: domain)
+      prefs.setVolatileDomain([
+        "normal": normal, "normalLeftMenu": menu, "keepStrip": true,
+        "trigger": BarTrigger.hover.rawValue, "symbol": "macwindow",
+      ], forName: domain)
+    }
+    // An unscheduled timer enables the same live transitions as after launch.
+    model.timer = Timer(timeInterval: 0.05, repeats: true) { _ in }
+    defer {
+      model.expand()
+      model.timer?.invalidate()
+      prefs.removeVolatileDomain(forName: domain)
+      prefs.setVolatileDomain(saved, forName: domain)
+    }
+    configure(normal: false)
+    model.updateSymbol()
+    model.rescanSoon(close: true)
+    precondition(!model.ordinary && model.aggregationPending && !model.persistent)
+    precondition(model.entrySymbol == "macwindow" && model.managementStatus.contains("等待授权"))
+    precondition(model.entryActionMask == [.leftMouseDown, .rightMouseUp])
+    model.symbolName = "transparent"
+    precondition(model.entrySymbol == "macwindow")
+    model.performToolbarAction(.preview)
+    model.performToolbarAction(.toggleAll)
+    model.collapse()
+    model.useShortcut("global")
+    model.suspend()
+    model.screenChanged()
+    model.screenChanged()
+    precondition(model.state == .expanded && !model.busy && !model.foldAfterScan)
+    precondition(model.rescanJob == nil && !model.queueRevealDuringScan())
+    model.applyPermissions(trusted: true, captureAllowed: false)
+    precondition(!model.ordinary && !model.aggregationPending && model.persistent)
+    precondition(model.entrySymbol == "macwindow" && model.foldAfterScan && model.rescanJob != nil)
+    let initialJob = model.rescanJob
+    model.snapshotJob = Task { try? await Task.sleep(for: .seconds(1)) }
+    precondition(model.queueRevealDuringScan() && model.pendingReveal == .entry)
+    precondition(model.rescanJob == initialJob && initialJob?.isCancelled == false)
+    precondition(model.snapshotJob?.isCancelled == true)
+    precondition(model.queueRevealDuringScan() && model.pendingReveal == nil)
+    model.busy = true
+    model.useShortcut("global")
+    precondition(model.pendingReveal == .shortcut && model.rescanJob == initialJob)
+    model.refreshIcons()
+    precondition(model.pendingReveal == .shortcut && model.foldAfterScan)
+    model.cancelQueuedEntry()
+    precondition(model.pendingReveal == nil)
+    print("PASS · 聚合待授权保留入口和原图标，唤醒后补授权自动识别，扫描中单击、双击、热键和刷新")
+
+    for state in [Coordinator.State.closed, .floating, .interacting, .expanded, .paused] {
+      model.expand()
+      model.state = state
+      model.images = ["fixture": NSImage(size: NSSize(width: 18, height: 18))]
+      model.applyPermissions(trusted: false, captureAllowed: false)
+      precondition(model.aggregationPending && model.images.isEmpty && !model.foldAfterScan)
+      precondition(model.state == (state == .paused ? .paused : .expanded))
+      model.applyPermissions(trusted: true, captureAllowed: false)
+      precondition(model.foldAfterScan == (state != .paused && state != .expanded))
+    }
+    model.state = .floating
+    model.applyPermissions(trusted: true, captureAllowed: true)
+    precondition(model.snapshotJob != nil && model.state == .floating)
+    model.applyPermissions(trusted: true, captureAllowed: false)
+    precondition(model.snapshotJob?.isCancelled == true && model.state == .floating)
+    model.expand()
+    print("PASS · 撤权后恢复折叠意图，保留主动展开和暂停，补授录屏后重启浮条取图")
+
+    configure(normal: true)
+    model.applyPermissions(trusted: false, captureAllowed: false)
+    precondition(model.ordinary && !model.aggregationPending && !model.persistent)
+    for state in [Coordinator.State.closed, .normal] {
+      model.state = state
+      precondition(model.entrySymbol == (state == .normal ? "chevron.right" : "chevron.left"))
+      precondition(model.entryActionMask == [.leftMouseDown, .rightMouseUp])
+    }
+    configure(normal: true, menu: true)
+    precondition(model.entryActionMask == [.leftMouseUp, .rightMouseUp])
+    print("PASS · 普通模式无需授权，展开和收起均在鼠标按下响应，左键菜单和右键菜单保留松开触发")
+  }
+
+  private static func modeButtons() {
+    let model = Coordinator()
+    guard model.supported else { return }
+    let prefs = model.defaults
+    // The test executable has its own preferences domain. Remove its value
+    // before the next test uses the registration domain.
+    precondition(Bundle.main.bundleIdentifier != "com.conlin.BarFold")
+    prefs.set(false, forKey: "normal")
+    defer {
+      model.expand()
+      prefs.removeObject(forKey: "normal")
+    }
+    let host = NSHostingView(rootView: Preferences(model: model))
+    host.frame = NSRect(x: 0, y: 0, width: 860, height: 660)
+    host.layoutSubtreeIfNeeded()
+    func radio(_ title: String, in view: NSView) -> NSButton? {
+      if let button = view as? NSButton, button.title == title { return button }
+      for child in view.subviews {
+        if let match = radio(title, in: child) { return match }
+      }
+      return nil
+    }
+    for normal in [true, false, false, true, false] {
+      let button = radio(normal ? "普通模式" : "聚合模式", in: host)!
+      precondition(button.sendAction(button.action, to: button.target))
+      precondition(model.ordinary == normal && model.foldAfterScan == (normal || model.ax))
+      precondition(model.entrySymbol == (normal ? "chevron.right" : "macwindow"))
+    }
+    print("PASS · 设置页原生单选按钮连续切换、重复选择和即时生效")
+  }
+
   private struct WeakView {
     weak var view: NSView?
   }
@@ -133,6 +253,10 @@ import SwiftUI
           host.sizingOptions = []
           host.layoutSubtreeIfNeeded()
           if page == 0 {
+            let modes = buttons(host).filter { ["聚合模式", "普通模式"].contains($0.title) }
+            precondition(modes.count == 2)
+            precondition(modes.filter { $0.state == .on }.map(\.title) == [normal ? "普通模式" : "聚合模式"])
+            precondition(model.ordinary == normal && model.aggregationPending == (!normal && !model.ax))
             let radios = buttons(host).filter { BarTrigger(rawValue: $0.title) != nil }
             precondition(radios.count == 3 && radios.allSatisfy { $0.isEnabled == !normal })
             precondition(radios.filter { $0.state == .on }.map(\.title) == [trigger.rawValue])

@@ -153,8 +153,15 @@ extension Coordinator {
   var trigger: BarTrigger {
     BarTrigger(rawValue: defaults.string(forKey: "trigger") ?? "") ?? .icon
   }
-  var ordinary: Bool { defaults.bool(forKey: "normal") || !ax }
-  var persistent: Bool { !ordinary && defaults.bool(forKey: "keepStrip") }
+  var ordinary: Bool { defaults.bool(forKey: "normal") }
+  var aggregationPending: Bool { !ordinary && !ax }
+  var persistent: Bool { !ordinary && ax && defaults.bool(forKey: "keepStrip") }
+  var managementStatus: String {
+    if state == .paused { return "已暂停管理" }
+    if entryObstructed { return "等待入口恢复" }
+    if aggregationPending { return "聚合模式 · 等待授权" }
+    return ordinary ? "普通模式" : "聚合模式"
+  }
   var timeout: TimeInterval { Interaction.delay(defaults.double(forKey: "delay")) }
   func installObservers() {
     for local in [false, true] {
@@ -209,10 +216,11 @@ extension Coordinator {
     return Interaction.blank(cg, on: band, excluding: blocked)
   }
   func observeClick(_ event: NSEvent) {
-    guard supported, !moving, !menuOpen, state != .paused else { return }
+    guard supported, !moving, !menuOpen, state != .paused, !aggregationPending else { return }
     // The pointer can already be outside by the time a queued panel event arrives.
     // Never dismiss the strip before its own button receives the press.
-    if let origin = event.window, origin === panel || origin === entry?.button?.window { return }
+    if let origin = event.window, origin === panel || origin === entry?.button?.window
+      || origin === b?.button?.window || origin === a?.button?.window { return }
     let mouse: CGPoint
     if let window = event.window {
       mouse = window.convertPoint(toScreen: event.locationInWindow)
@@ -222,6 +230,7 @@ extension Coordinator {
       mouse = NSEvent.mouseLocation
     }
     let down = event.type == .leftMouseDown || event.type == .rightMouseDown
+    if down { cancelQueuedEntry() }
     if state == .normal && down {
       monitorPopup = menuScreen(mouse) != nil
       outsideSince = nil
@@ -244,11 +253,6 @@ extension Coordinator {
       !event.modifierFlags.contains(.command), let screen = menuScreen(mouse),
       !(entry.button?.window?.frame.contains(mouse) ?? false)
     else { return }
-    if event.window != nil
-      && (event.window === b.button?.window || event.window === a.button?.window)
-    {
-      return
-    }
     hoverJob?.cancel()
     hoverJob = Task {
       let blank = await blankPoint(mouse, screen: screen)
@@ -258,11 +262,19 @@ extension Coordinator {
       if state == .closed { reveal() }
     }
   }
-  func switchMode() {
+  func selectMode(normal: Bool) {
+    guard supported, !moving else { return }
+    let changed = ordinary != normal
+    if changed { defaults.set(normal, forKey: "normal") }
+    // A selected radio can be pressed again after granting access in Settings.
+    updatePermissions(checkLogin: false)
+    guard changed else { return }
     updateSymbol()
     syncShortcuts()
-    guard state != .paused, !moving else { return }
     dwell.reset()
+    hoverJob?.cancel()
+    hoverJob = nil
+    guard state != .paused else { return }
     if ordinary && (state == .floating || state == .closed) {
       membershipJob?.cancel()
       pendingApps.removeAll()
@@ -271,10 +283,10 @@ extension Coordinator {
       return
     }
     expand()
-    rescanSoon(close: true)
+    rescanSoon(close: !layoutSession)
   }
   func setPinned(_ enabled: Bool) {
-    guard !ordinary, enabled != persistent else { return }
+    guard !ordinary, ax, enabled != persistent else { return }
     defaults.set(enabled, forKey: "keepStrip")
     if persistent && state == .closed {
       reveal(hover: true)

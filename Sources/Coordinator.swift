@@ -64,7 +64,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published private(set) var entryObstructed = false
   enum ToolbarAction { case preview, toggleAll }
   var previewButtonFrame = CGRect.zero
-  private var previewAfterScan = false
+  enum PendingReveal { case entry, shortcut, preview }
+  private(set) var pendingReveal: PendingReveal?
+  private var resumeAfterGrant = false
   var dismissStripOnExit = false
   var lastStripAnchor: CGPoint?
   var closeWhenFinished = false
@@ -79,7 +81,6 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var activePID: pid_t?
   var blocked = [CGRect]()
   var expandedBounds: Boundaries?
-  private var markerSettlesAt: TimeInterval = 0
   private let writes = DispatchQueue(label: "com.conlin.BarFold.layout", qos: .utility)
   private var queuedLayout: Layout?
   private var displayedSymbol: String?
@@ -182,6 +183,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     schedulePointerCheck()
     let first = !defaults.bool(forKey: "welcomed")
     if first || defaults.bool(forKey: "pending") || !message.isEmpty {
+      resumeAfterGrant = first && aggregationPending && !defaults.bool(forKey: "pending")
+        && message.isEmpty && state != .paused
       if defaults.bool(forKey: "pending") {
         message = "上次操作未完成，请核对排列后再收起。"
         defaults.set(false, forKey: "pending")
@@ -209,20 +212,29 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
     return item
   }
+  var entrySymbol: String {
+    if ordinary { return state == .normal || state == .expanded ? "chevron.right" : "chevron.left" }
+    return aggregationPending && symbolName == "transparent" ? "macwindow" : symbolName
+  }
   func updateSymbol() {
     let choice = defaults.string(forKey: "symbol") ?? "macwindow"
     if symbolName != choice { symbolName = choice }
-    let regular = ordinary
-    // The strip responds on mouse-down. Keep menu and ordinary clicks on release.
-    entry?.button?.sendAction(
-      on: regular ? [.leftMouseUp, .rightMouseUp] : [.leftMouseDown, .rightMouseUp])
-    let symbol =
-      regular
-      ? ((state == .normal || state == .expanded) ? "chevron.right" : "chevron.left") : symbolName
+    let symbol = entrySymbol
+    entry?.button?.sendAction(on: entryActionMask)
+    let help = aggregationPending && state != .paused ? "聚合模式等待辅助功能授权，点击查看权限" : "BarFold · " + managementStatus
+    if entry?.button?.toolTip != help {
+      entry?.button?.toolTip = help
+      entry?.button?.setAccessibilityHelp(help)
+    }
     guard let button = entry?.button, displayedSymbol != symbol else { return }
     displayedSymbol = symbol
     button.image = StatusIcon.image(symbol)
     button.setAccessibilityLabel("BarFold")
+  }
+  var entryActionMask: NSEvent.EventTypeMask {
+    // Use the same edge for opening and closing so one gesture cannot toggle twice.
+    ordinary && defaults.bool(forKey: "normalLeftMenu")
+      ? [.leftMouseUp, .rightMouseUp] : [.leftMouseDown, .rightMouseUp]
   }
   func selectSymbol(_ name: String) {
     do {
@@ -273,15 +285,20 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if entry != nil && window?.isVisible == true { updatePermissions() }
   }
   func updatePermissions(checkLogin: Bool = true) {
+    applyPermissions(trusted: AXIsProcessTrusted(), captureAllowed: CGPreflightScreenCaptureAccess())
+    if checkLogin {
+      let enabled = SMAppService.mainApp.status == .enabled
+      if enabled != login { login = enabled }
+    }
+  }
+  func applyPermissions(trusted: Bool, captureAllowed: Bool) {
     let wasAX = ax
     let wasCapture = capture
-    let trusted = AXIsProcessTrusted()
-    let allowed = CGPreflightScreenCaptureAccess()
-    let enabled = checkLogin ? SMAppService.mainApp.status == .enabled : login
     if trusted != ax { ax = trusted }
-    if allowed != capture { capture = allowed }
-    if enabled != login { login = enabled }
+    if captureAllowed != capture { capture = captureAllowed }
     if wasAX != ax {
+      dwell.reset()
+      cachedAt = 0
       schedulePointerCheck()
       updateSymbol()
       if supported && timer != nil { syncShortcuts() }
@@ -292,19 +309,23 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       snapshotJob?.cancel()
     }
     if wasAX && !ax {
+      let managed = foldAfterScan || foldedBeforeSleep || (state != .expanded && state != .paused)
       clear()
-      message = "辅助功能不可用，已切换为手动分组。"
+      // Preserve an explicit "展开全部" as well as an ongoing layout edit.
+      resumeAfterGrant = !ordinary && managed
+      if ordinary && managed && !layoutSession { rescanSoon(close: true) }
+      return
     }
-    if timer != nil, supported, !moving, state != .paused {
-      if ax && !wasAX && !ordinary && (state == .normal || state == .closed) {
-        // A permission grant can change the effective mode without changing
-        // the stored radio button. Populate the strip before the next click.
-        switchMode()
-      } else if ax && (!wasAX || (capture && !wasCapture)) && state == .expanded
-        && layoutSession && !foldAfterScan && window?.isVisible == true
-      {
-        rescanSoon()
-      }
+    guard timer != nil, supported, !moving, state != .paused, ax else { return }
+    if !wasAX && !ordinary && resumeAfterGrant && !layoutSession {
+      resumeAfterGrant = false
+      rescanSoon(close: true)
+    } else if (!wasAX || (capture && !wasCapture)) && state == .expanded
+      && layoutSession && !foldAfterScan && window?.isVisible == true
+    {
+      rescanSoon()
+    } else if capture && !wasCapture && state == .floating {
+      refreshStripImages(strip.items)
     }
   }
   func setLogin(_ value: Bool) {
@@ -412,7 +433,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if busy { busy = false }
     if moving { moving = false }
     closeWhenFinished = false
-    previewAfterScan = false
+    pendingReveal = nil
     panel?.dismissStrip(animated: fadeStrip)
     outsideSince = nil
     visibleUntil = nil
@@ -430,20 +451,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if item.length != 16 { item.length = 16 }
     if item.button?.imagePosition != .imageOnly { item.button?.imagePosition = .imageOnly }
   }
-  private func restoreMarker() {
-    guard !b.isVisible else { return }
-    b.isVisible = true
-    // Only a layout scan needs to wait for the native insertion to finish.
-    markerSettlesAt = ProcessInfo.processInfo.systemUptime + 0.55
-  }
   func narrow() {
     if let a { narrow(a) }
-    if let b {
-      narrow(b)
-      restoreMarker()
-    }
+    if let b { narrow(b) }
   }
   func expand() {
+    resumeAfterGrant = false
     cancelJobs()
     membershipJob?.cancel()
     pendingApps.removeAll()
@@ -482,7 +495,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   func windowWillClose(_ notification: Notification) {
     if notification.object as? NSWindow === window {
-      previewAfterScan = false
+      if pendingReveal == .preview { pendingReveal = nil }
       leaveLayout()
       window?.contentView = nil
       NSApp.setActivationPolicy(.accessory)
@@ -491,14 +504,20 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   func navigate(_ tab: Int) {
     if tab != 1 { leaveLayout() }
     if page != tab {
-      previewAfterScan = false
+      if pendingReveal == .preview { pendingReveal = nil }
       page = tab
     }
     if tab == 2 { updatePermissions(checkLogin: false) }
   }
   func refresh(thenClose: Bool = false, retries: Int = 2, background: Bool = false) {
-    guard ax, supported, state == .expanded, !moving, let markers = bounds() else {
+    guard ax, supported, state == .expanded, !moving else {
       if thenClose { finishCollapse() }
+      return
+    }
+    // Saved offsets can help display an entry, but cannot establish ownership
+    // of a group while AppKit is still arranging the status windows.
+    guard let markers = actualBounds() else {
+      retryLayoutScan(close: thenClose, retries: retries, background: background)
       return
     }
     serial += 1
@@ -516,28 +535,32 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       // without discarding cached pinned icons needed by the layout page.
       let cacheIDs = Layout.reusableIcons(previous: items, current: found)
       var nextImages = images.filter { cacheIDs.contains($0.key) }
-      if isCapturing {
+      var complete = !isCapturing
+      if isCapturing && !(thenClose && pendingReveal != nil) {
         let targets = thenClose
           ? found.filter { nextImages[$0.id] == nil || markers.zone($0.frame.midX) == .folded }
           : found
-        let fresh = await Snapshots.collect(
-          targets, scale: scale, visibleBand: menuBand, discovery: discovery,
-          cachedIDs: Set(nextImages.keys))
-        guard !Task.isCancelled, serial == generation else { return }
-        for (id, image) in fresh {
-          nextImages[id] = NSImage(
-            cgImage: image,
-            size: NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale))
+        // An entry press can cancel just the expensive capture batch. Keep
+        // the verified membership scan and fill in the strip images later.
+        let job = Task { [discovery, menuBand] in
+          let fresh = await Snapshots.collect(
+            targets, scale: scale, visibleBand: menuBand, discovery: discovery,
+            cachedIDs: Set(nextImages.keys))
+          guard !Task.isCancelled else { return }
+          for (id, image) in fresh {
+            nextImages[id] = NSImage(
+              cgImage: image,
+              size: NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale))
+          }
         }
+        snapshotJob = job
+        await job.value
+        guard !Task.isCancelled, serial == generation else { return }
+        complete = !job.isCancelled
       }
       if busy { busy = false }
-      guard let now = bounds(), markers.matches(now) else {
-        if retries > 0 {
-          rescanSoon(close: thenClose, forceScan: true, retries: retries - 1, background: background)
-          return
-        }
-        message = "布局已变化，请重新识别。"
-        foldAfterScan = false
+      guard let now = actualBounds(), markers.matches(now) else {
+        retryLayoutScan(close: thenClose, retries: retries, background: background)
         return
       }
       guard !entryObstructed else {
@@ -556,9 +579,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       }
       if capture && !CGPreflightScreenCaptureAccess() { updatePermissions(checkLogin: false) }
       if !capture { nextImages.removeAll() }
-      // Publish only after the last await. The first frame has real icons and
-      // usable controls, and subsequent scans keep the previous frame intact.
-      layoutReady = isCapturing == capture
+      // An interrupted batch still has actionable rows and reusable icons.
+      layoutReady = complete && isCapturing == capture
       if items != found { items = found }
       expandedBounds = markers
       var next = layout
@@ -574,9 +596,22 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       }
     }
   }
+  private func retryLayoutScan(close: Bool, retries: Int, background: Bool) {
+    guard retries > 0 else {
+      pendingReveal = nil
+      foldAfterScan = false
+      message = "分隔标记位置不稳定，已保留分组。请检查菜单栏布局后重新识别。"
+      return
+    }
+    rescanSoon(close: close, forceScan: true, retries: retries - 1, background: background)
+  }
   func collapse(force: Bool = false) {
     guard supported, state != .paused, state != .closed, !moving else { return }
     guard !entryObstructed else { return }
+    if aggregationPending {
+      resumeAfterGrant = true
+      return
+    }
     if state == .floating {
       if persistent && !force { return }
       dwell.suppress()
@@ -600,19 +635,32 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   private func finishCollapse() {
     foldAfterScan = false
-    guard state == .expanded, let markers = bounds() else { return }
+    let revealRequest = pendingReveal
+    pendingReveal = nil
+    guard !aggregationPending, state == .expanded, let markers = bounds() else { return }
     guard !entryObstructed else { return }
     expandedBounds = markers
     if !message.isEmpty { message = "" }
-    let preview = previewAfterScan
     closeMarkers()
-    if preview && window?.isVisible == true { testEntry() }
+    if revealRequest == .entry { reveal() }
+    if revealRequest == .shortcut { useShortcut("global") }
+    if revealRequest == .preview && window?.isVisible == true { testEntry() }
+  }
+  // A user can click while a startup, mode or wake scan is still in flight.
+  // Coalesce the gesture with that scan rather than starting the scan over.
+  func queueRevealDuringScan(shortcut: Bool = false) -> Bool {
+    guard state == .expanded, foldAfterScan, !aggregationPending else { return false }
+    pendingReveal = pendingReveal == nil ? (shortcut ? .shortcut : .entry) : nil
+    if pendingReveal != nil { snapshotJob?.cancel() }
+    return true
+  }
+  func cancelQueuedEntry() {
+    if pendingReveal != .preview { pendingReveal = nil }
   }
   private func closeMarkers() {
     dwell.suppress()
     cancelJobs()
     widen(b)
-    restoreMarker()
     narrow(a)
     state = .closed
     updateSymbol()
@@ -657,7 +705,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     strip.items = []
   }
   @objc func suspend() {
-    foldedBeforeSleep = foldedBeforeSleep || foldAfterScan || (state != .expanded && state != .paused)
+    foldedBeforeSleep = foldedBeforeSleep || resumeAfterGrant || foldAfterScan
+      || (state != .expanded && state != .paused)
     clear()
   }
   @objc func screenChanged() {
@@ -668,19 +717,19 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     // Wake, active Space and display notifications often arrive as a burst.
     // The first callback expands the markers temporarily to measure them.
     let closed =
-      foldedBeforeSleep || foldAfterScan || state == .closed || state == .floating
+      foldedBeforeSleep || resumeAfterGrant || foldAfterScan || state == .closed || state == .floating
       || state == .normal || state == .interacting
     foldedBeforeSleep = false
     clear()
     rescanSoon(close: closed)
   }
   func performToolbarAction(_ action: ToolbarAction) {
-    guard supported, !busy, !moving, state != .paused else { return }
+    guard supported, !busy, !moving, state != .paused, !aggregationPending else { return }
     guard !entryObstructed else { return }
     switch action {
     case .preview:
       if state == .expanded && !ordinary && !layoutReady {
-        previewAfterScan = true
+        pendingReveal = .preview
         rescanSoon(close: true)
       } else {
         testEntry()
@@ -691,8 +740,15 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   // Only our own status window is relevant. A hidden menu bar is not a lost entry.
   private func checkEntryPosition() {
+    // System Settings may grant or revoke access while our window is closed.
+    // Reuse the low-frequency timer. Never poll login items on this path.
+    if !moving && (!ordinary || ax || layoutSession || page == 2 && window?.isVisible == true) {
+      let trusted = AXIsProcessTrusted()
+      if trusted != ax {
+        applyPermissions(trusted: trusted, captureAllowed: CGPreflightScreenCaptureAccess())
+      }
+    }
     guard supported, state != .paused, !moving, !busy, state != .interacting,
-      ProcessInfo.processInfo.systemUptime >= markerSettlesAt,
       NSMenu.menuBarVisible(), let frame = entry?.button?.window?.frame
     else {
       missedEntry = false
@@ -717,6 +773,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if message == positionNote { message = "" }
       rescanSoon(close: false)
     }
+    updateSymbol()
   }
   @objc private func appListChanged(_ notification: Notification) {
     guard
@@ -748,6 +805,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     close: Bool = false, forceScan: Bool = false, retries: Int = 2, background: Bool = false
   ) {
     guard supported, state == .expanded, !moving, !entryObstructed else { return }
+    if aggregationPending {
+      if close { resumeAfterGrant = true }
+      return
+    }
+    resumeAfterGrant = false
     foldAfterScan = close
     rescanJob?.cancel()
     if !close && ax && !background { busy = true }
@@ -755,8 +817,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       // AppKit can report saved positions while the actual marker windows
       // are still sliding in. Only a full scan needs stable geometry.
       let scan = !close || !ordinary || forceScan
-      let settling = markerSettlesAt - ProcessInfo.processInfo.systemUptime
-      try? await Task.sleep(for: .seconds(max(scan ? 0.175 : 0.1, settling)))
+      try? await Task.sleep(for: .milliseconds(scan ? 175 : 100))
       guard !Task.isCancelled, state == .expanded else { return }
       if scan { updatePermissions(checkLogin: false) }
       guard !Task.isCancelled, state == .expanded else { return }
@@ -778,6 +839,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       }
       guard bounds() != nil else {
         foldAfterScan = false
+        pendingReveal = nil
         message = "未检测到分隔标记，请在系统设置 → 菜单栏中允许显示 BarFold。"
         return
       }
@@ -818,6 +880,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     NSApp.activate()
   }
   @objc func toggle(_ sender: NSStatusBarButton) {
+    if NSApp.currentEvent?.modifierFlags.contains(.command) == true { return }
     if NSApp.currentEvent?.type == .rightMouseUp
       || NSApp.currentEvent?.modifierFlags.contains(.control) == true
     {
@@ -835,6 +898,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     // An accessibility press may have no current mouse event at all.
     let onEntry = sender === entry.button
+    if state == .paused { show(0); return }
+    if aggregationPending {
+      updatePermissions(checkLogin: false)
+      if aggregationPending { show(2); return }
+    }
     if ordinary && defaults.bool(forKey: "normalLeftMenu") && onEntry {
       openMenu()
       return
@@ -845,6 +913,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       return
     }
     dwell.suppress()
+    if onEntry && queueRevealDuringScan() { return }
     switch state {
     case .closed: reveal()
     case .paused: show(0)
@@ -877,7 +946,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if ordinary {
         add("普通模式下左键点击图标显示菜单", #selector(leftMenu), to: tools)
         tools.items.last?.state = defaults.bool(forKey: "normalLeftMenu") ? .on : .off
-      } else {
+      } else if !aggregationPending {
         add("聚合模式下工具条始终显示", #selector(pinMenu), to: tools)
         tools.items.last?.state = persistent ? .on : .off
       }
@@ -902,8 +971,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   @objc func refreshIcons() {
     guard supported, state != .paused, !moving else { return }
-    let close = state != .expanded
+    if aggregationPending { show(2); return }
+    let close = foldAfterScan || state != .expanded
+    let request = pendingReveal
     expand()
+    pendingReveal = request
     rescanSoon(close: close, forceScan: true)
   }
   @objc private func pinMenu() {
@@ -911,6 +983,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   @objc private func leftMenu() {
     defaults.set(!defaults.bool(forKey: "normalLeftMenu"), forKey: "normalLeftMenu")
+    updateSymbol()
   }
   @objc func feedback() {
     if let url = URL(string: "https://github.com/Conlin-Git/BarFold/issues/new") {
