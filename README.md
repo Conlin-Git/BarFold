@@ -1,6 +1,12 @@
 # BarFold
 
-个人用 macOS 菜单栏管理器。Apple 芯片，macOS 26。系统升级到其他主版本时，仅保留设置和更新入口。
+适用于 Apple 芯片 Mac 和 macOS 26 的菜单栏图标管理器。支持原生展开、聚合浮条、图标分组和快捷键。系统升级到其他主版本时，仅保留设置和更新入口。
+
+[下载最新正式版](https://github.com/Conlin-Git/BarFold/releases/latest) · [使用和构建说明](#第一次使用) · [问题反馈](https://github.com/Conlin-Git/BarFold/issues)
+
+下载 `BarFold-版本.zip`，解压后放进“应用程序”。也可以通过 [Atrium](https://github.com/Conlin-Git/Atrium/releases/latest) 安装。应用使用 BarFold 专属自签名证书，未经过 Apple 公证。
+
+**首次升级到 1.2.9** 从 1.2.8 或更早版本升级时，请退出旧版并原位替换，或使用 Atrium 1.0.3 及以上版本更新。更换代码签名后，系统可能要求重新授权辅助功能和屏幕录制。布局与偏好设置保留。
 
 ## 第一次使用
 
@@ -50,13 +56,11 @@ BarFold 只检查自己入口的显示位置。菜单栏可见时，如果入口
 - 菜单栏布局中的图标和应用名分别沿固定的中心线和左边缘对齐。悬停可查看完整应用名。在“更多设置”中取消“布局中显示应用名称”可切换为图标居中。首次进入时会等待系统排版稳定，位置变化时最多重试两次。
 - 普通开合不扫描全机或写布局。普通模式离开菜单栏后保留短暂缓冲，并在菜单打开时继续显示。聚合模式重用窗口和最近快照，显示超过 280 毫秒后才启动实时取图。布局按实际变更异步保存，退出时等待保存完成。
 
-## 私有分发
+## 软件更新
 
-源码仅保存在私有仓库。构建、签名和分发分开执行，脚本不会上传安装文件。首次安装只发送 `BarFold-版本.zip`。自签名用于保持本机版本间的身份，不等同于 Apple 公证，其他 Mac 可能阻止打开。文件可被转发，没有账号、设备绑定或远程撤销。
+1.2.9 起默认从 GitHub Releases 读取签名更新清单。可以手动检查或开启每日自动检查，收到提示后由你决定是否安装。更新不需要 GitHub 账号。
 
-更新时只发送 `BarFold-Updates-版本.zip`，解压外层后保留内部版本 ZIP 原样。在“软件更新”里选中包含 appcast.xml 的文件夹，点击“检查更新”。若将这些文件放入固定的更新目录，下次替换文件时请先放包，最后替换清单。也可开启每天自动检查。只从指定目录检查，不会从私有仓库拉取，不需要 GitHub 凭证。
-
-更新沿用 Sparkle，使用本机回环地址、随机端口和随机路径向本机的 Sparkle 提供目录内受限文件。没有对局域网开放下载。清单、完整包和可用的增量包均需通过 EdDSA 验证。退出应用时监听随进程结束。默认目录为 `~/Library/Application Support/BarFold/Updates`。
+离线使用时，在“软件更新”切换到本地目录，选择包含本地签名清单和原始 ZIP 的文件夹。本地分发套件需要先解压外层，内部 ZIP 保持原样。默认目录为 `~/Library/Application Support/BarFold/Updates`。本地模式仅在回环地址提供清单和安装包，使用随机端口和路径。GitHub 和本地清单分别绑定不同的下载来源。
 
 ## 开发
 
@@ -81,14 +85,16 @@ Build/IconBenchmark --stress
 
 首次引入 Sparkle 2.10.1 会校验官方归档 SHA-256。构建和发布工具留在 Vendor，未加入仓库。临时签名仅用于开发，发布脚本拒绝临时签名。
 
-正式发版需有钥匙串里的 Misaka Self Signed 代码签名证书和 Conlin-BarFold 更新签名账户。两者用途不同，不能在升级时任意更换。发布机需独立保管凭据。应用只包含更新公钥。
+正式发布使用 `scripts/release.conf` 指定的 BarFold 代码签名证书和独立 Sparkle 更新密钥。两者均由发布者保管。普通开发构建使用上面的临时签名即可，不要用开发版覆盖日常安装版。
 
 ```sh
-Tools/release.sh 1.2.8 Notes.md
-Tests/updates.sh
+Tools/release.sh 1.2.9 Notes.md
+scripts/release.sh verify
+# 提交并推送已验证的版本后发布
+scripts/release.sh publish Notes.md
 ```
 
-后续填写新版本和更新说明，构建号随版本递增。Release 构建使用整体优化，dSYM 独立存放。输出在 Build/Release-版本。存在上一版完整 ZIP 时生成增量，重新应用并校验内容与签名。Tests/updates.sh 使用独立的旧版元数据测试副本和真实 Sparkle 信息检查，不安装或替换正在使用的应用。
+`scripts/release.sh package` 按当前版本打包。`Tools/release.sh` 可以同时递增版本和构建号。两种方式都会运行基础检查、更新清单验签、篡改拒绝与独立副本升级测试。产物在 `Build/Release-版本` 下。发布附件仅含完整 ZIP、同名 .sig、签名 appcast.xml 及可用的增量包。离线套件和 dSYM 留在本机。上一个完整包的签名身份和更新公钥必须一致，才会创建增量并验证还原结果。
 
 ## 文件导览
 
@@ -97,5 +103,5 @@ Tests/updates.sh
 - Sources/Layout.swift 保存版本化的布局与备份。系统实际位置决定分区。
 - Sources/Strip.swift 与 Views.swift 提供工具条和布局表，Preferences.swift 和 LearningPage.swift 提供六页设置和本地教程。
 - Sources/Interaction.swift、MenuBehavior.swift 和 Shortcuts.swift 处理触发条件、系统间距与原生快捷键。
-- Sources/UpdateService.swift 负责本地更新目录和 Sparkle。
+- Sources/UpdateService.swift 管理 GitHub、本地目录和 Sparkle 更新。
 - [技术方案](技术方案.md) 说明当前实现，[交互原型](原型.html) 保留早期演示。

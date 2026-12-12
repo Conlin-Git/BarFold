@@ -1,19 +1,28 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-identity="${BARFOLD_SIGN_IDENTITY:-Misaka Self Signed}"
+source scripts/release.conf
+if [[ "${BARFOLD_SIGN_IDENTITY:-}" == - ]]; then
+    identity=-
+elif [[ ! "$identity" =~ ^[A-Fa-f0-9]{40}$ || "${BARFOLD_SIGN_IDENTITY:-$identity}" != "$identity" ]]; then
+    echo '请核对 scripts/release.conf 中的 BarFold 证书指纹。' >&2
+    exit 1
+fi
 vendor="$PWD/Vendor/Sparkle"
 [[ -d "$vendor/Sparkle.framework" ]] || Tools/bootstrap.sh
-version=$(plutil -extract CFBundleShortVersionString raw Info.plist)
-out="$PWD/Build/Release-$version"
+version=$(plutil -extract CFBundleShortVersionString raw "$plist")
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+out="$PWD/${out//VERSION/$version}"
 mkdir -p "$out" Build/cache
 stage=$(mktemp -d "$PWD/Build/stage.XXXXXX")
-app="$stage/BarFold.app"
-c="$app/Contents"
+trap 'rm -rf "$stage"' EXIT
+shasum -a 256 "$plist" Sources/*.swift Tools/{Icon.swift,build.sh,bootstrap.sh} scripts/release.conf > "$stage/build-inputs.sha256"
+staged_app="$stage/$name.app"
+c="$staged_app/Contents"
 mkdir -p "$c"/{Frameworks,Resources,MacOS}
 ditto "$vendor/Sparkle.framework" "$c/Frameworks/Sparkle.framework"
 cp "$vendor/LICENSE" "$c/Resources/Sparkle-LICENSE.txt"
-cp Info.plist "$c/"
+cp "$plist" "$c/Info.plist"
 if [[ ! -f Build/BarFold.icns || Tools/Icon.swift -nt Build/BarFold.icns ]]; then
     xcrun swift -module-cache-path Build/cache Tools/Icon.swift Build/BarFold.iconset
     iconutil -c icns -o Build/BarFold.icns Build/BarFold.iconset
@@ -31,8 +40,17 @@ if [[ "$identity" != "-" ]]; then
         codesign --force --sign "$identity" --preserve-metadata=identifier,entitlements,flags "$code"
     done
 fi
-codesign --force --sign "$identity" "$app"
-codesign --verify --strict --deep "$app"
-if [[ -d Build/BarFold.app ]]; then mv Build/BarFold.app "$stage/previous.app"; fi
-mv "$app" Build/BarFold.app
-codesign -dr - Build/BarFold.app
+codesign --force --sign "$identity" "$staged_app"
+if [[ "$identity" == - ]]; then
+    codesign --verify --strict --deep "$staged_app"
+else
+    codesign --verify --strict --deep "-R=$requirement" "$staged_app"
+fi
+shasum -a 256 -c "$stage/build-inputs.sha256" >/dev/null
+if [[ -d "$app" ]]; then mv "$app" "$stage/previous.app"; fi
+if ! mv "$staged_app" "$app"; then
+    if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$app"; fi
+    exit 1
+fi
+mv "$stage/build-inputs.sha256" "$out/"
+codesign -dr - "$app"

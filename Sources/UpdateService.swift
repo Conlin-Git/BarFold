@@ -110,14 +110,51 @@ final class FolderFeed: Sendable {
   }
 }
 
+enum UpdateSource: String {
+  case github, local
+
+  static func selected(_ saved: String?, directoryOverride: URL?) -> Self {
+    if directoryOverride != nil { return .local }
+    return saved.flatMap(Self.init(rawValue:)) ?? .github
+  }
+
+  static func githubFeed(_ value: String?) -> URL? {
+    guard let value, let url = URL(string: value), url.scheme == "https", url.host == "github.com",
+      url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
+      url.pathComponents.count == 7,
+      url.pathComponents.suffix(4) == ["releases", "latest", "download", "appcast.xml"]
+    else { return nil }
+    return url
+  }
+
+  func accepts(_ archive: URL?, from feed: URL?) -> Bool {
+    guard let archive, let feed, archive.user == nil, archive.password == nil else { return false }
+    switch self {
+    case .local:
+      return archive.host == "127.0.0.1" && archive.scheme == "http"
+        && archive.deletingLastPathComponent() == feed.deletingLastPathComponent()
+    case .github:
+      return archive.scheme == "https" && archive.host == "github.com" && archive.port == nil
+        && archive.pathComponents.prefix(4) == feed.pathComponents.prefix(4)
+        && archive.pathComponents.count == 7
+        && (archive.pathComponents[4] == "download"
+          || archive.pathComponents[4...5] == ["latest", "download"])
+        && ["zip", "delta"].contains(archive.pathExtension)
+    }
+  }
+}
+
 @MainActor
 final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   @preconcurrency SPUStandardUserDriverDelegate
 {
   private var controller: SPUStandardUpdaterController?
   private var bridge: FolderFeed?
-  private var feed: String?
+  private var feed: URL?
+  private var pathCheck: Task<Void, Never>?
   private var observers = Set<AnyCancellable>()
+  @Published private(set) var source = UpdateSource.github
+  @Published private(set) var inSession = false
   @Published var ready = false
   @Published var status = "准备检查更新"
   @Published var available: String?
@@ -131,52 +168,87 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   private var found: String?
   private var readFeed = false
 
-  func start(_ source: URL? = nil) {
+  func start(_ directoryOverride: URL? = nil) {
+    guard controller?.updater.sessionInProgress != true else { return }
+    pathCheck?.cancel()
+    pathCheck = nil
     ready = false
     feed = nil
     bridge = nil
-    if let source {
-      directory = source
+    found = nil
+    readFeed = false
+    available = nil
+    source = UpdateSource.selected(
+      UserDefaults.standard.string(forKey: "updateSource"), directoryOverride: directoryOverride)
+    if source == .github {
+      let configured = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
+      guard let url = UpdateSource.githubFeed(configured) else {
+        fail("此版本未配置 GitHub 更新地址，可切换到本地目录。")
+        return
+      }
+      connect(url)
+      return
+    }
+    status = "正在准备本地更新目录…"
+    if let directoryOverride {
+      directory = directoryOverride
     } else if let path = UserDefaults.standard.string(forKey: "updatesFolder") {
       directory = URL(fileURLWithPath: path)
     }
     do {
-      if source == nil && UserDefaults.standard.string(forKey: "updatesFolder") == nil {
+      if directoryOverride == nil && UserDefaults.standard.string(forKey: "updatesFolder") == nil {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       }
       let server = try FolderFeed(directory)
       bridge = server
       server.start { [weak self, weak server] url in
         guard let self, let server, self.bridge === server else { return }
-        guard let url else {
+        guard let url, let endpoint = URL(string: url) else {
           self.fail("无法启动本机更新服务")
           return
         }
-        self.feed = url
-        if self.controller == nil {
-          let c = SPUStandardUpdaterController(
-            startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
-          self.controller = c
-          do { try c.updater.start() } catch {
-            self.controller = nil
-            self.fail(error.localizedDescription)
-            return
-          }
-          self.automatic = c.updater.automaticallyChecksForUpdates
-          self.last = c.updater.lastUpdateCheckDate
-          c.updater.publisher(for: \.canCheckForUpdates).sink { [weak self] value in
-            guard let self else { return }
-            self.ready = value && self.feed != nil
-          }.store(in: &self.observers)
-        }
-        self.ready = self.controller?.updater.canCheckForUpdates ?? false
-        self.status = self.hasFeed ? "已连接本地更新目录" : "请将收到的更新清单和安装包放入更新目录"
-        if self.probe { self.controller?.updater.checkForUpdateInformation() }
+        self.connect(endpoint)
       }
     } catch { fail(error.localizedDescription) }
   }
+  private func connect(_ url: URL) {
+    feed = url
+    if let controller {
+      controller.updater.resetUpdateCycleAfterShortDelay()
+    } else {
+      let c = SPUStandardUpdaterController(
+        startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
+      do { try c.updater.start() } catch {
+        fail(error.localizedDescription)
+        return
+      }
+      controller = c
+      automatic = c.updater.automaticallyChecksForUpdates
+      last = c.updater.lastUpdateCheckDate
+      c.updater.publisher(for: \.canCheckForUpdates).sink { [weak self] value in
+        guard let self else { return }
+        self.ready = value && self.feed != nil && self.pathCheck == nil
+      }.store(in: &observers)
+      c.updater.publisher(for: \.sessionInProgress).sink { [weak self] value in
+        self?.inSession = value
+      }.store(in: &observers)
+    }
+    ready = controller?.updater.canCheckForUpdates ?? false
+    if source == .github {
+      status = "可从 GitHub Releases 检查更新"
+    } else {
+      status = hasFeed ? "已连接本地更新目录" : "请将收到的更新清单和安装包放入更新目录"
+    }
+    if probe { controller?.updater.checkForUpdateInformation() }
+  }
   private var hasFeed: Bool {
-    FileManager.default.fileExists(atPath: directory.appendingPathComponent("appcast.xml").path)
+    feed != nil && (source == .github
+      || FileManager.default.fileExists(atPath: directory.appendingPathComponent("appcast.xml").path))
+  }
+  func setSource(_ next: UpdateSource) {
+    guard source != next, controller?.updater.sessionInProgress != true else { return }
+    UserDefaults.standard.set(next.rawValue, forKey: "updateSource")
+    start()
   }
   private func fail(_ message: String) {
     status = message
@@ -202,9 +274,8 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
         status = "所选目录缺少 appcast.xml"
         return
       }
+      guard controller?.updater.sessionInProgress != true else { return }
       UserDefaults.standard.set(url.path, forKey: "updatesFolder")
-      ready = false
-      available = nil
       start(url)
     }
   }
@@ -219,10 +290,43 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
       return
     }
     status = "正在检查更新…"
-    NSApp.activate()
-    c.checkForUpdates(nil)
+    if source == .local || c.updater.sessionInProgress {
+      c.checkForUpdates(nil)
+      return
+    }
+    // A manual check while offline should stay in the settings page. Scheduled
+    // checks and reminders are handled by Sparkle without activating the app.
+    ready = false
+    pathCheck = Task { [weak self] in
+      let monitor = NWPathMonitor()
+      defer { monitor.cancel() }
+      for await path in monitor {
+        guard let self, !Task.isCancelled, self.source == .github else { return }
+        self.pathCheck = nil
+        self.ready = c.updater.canCheckForUpdates
+        guard path.status != .unsatisfied else {
+          self.status = "未连接网络，请联网后重试，或选择本地更新目录。"
+          return
+        }
+        if self.ready { c.checkForUpdates(nil) }
+        return
+      }
+    }
   }
-  func feedURLString(for updater: SPUUpdater) -> String? { feed }
+  func feedURLString(for updater: SPUUpdater) -> String? { feed?.absoluteString }
+  func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+    // Returning nil from the feed delegate would otherwise allow a fallback
+    // to the bundled GitHub URL while the local listener is starting.
+    guard hasFeed else { throw CocoaError(.fileReadNoSuchFile) }
+  }
+  func updater(
+    _ updater: SPUUpdater, shouldProceedWithUpdate item: SUAppcastItem, updateCheck: SPUUpdateCheck
+  ) throws {
+    guard source.accepts(item.fileURL?.absoluteURL, from: feed) else {
+      throw NSError(domain: "BarFold.Updates", code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "安装包地址与当前更新来源不符。"])
+    }
+  }
   var supportsGentleScheduledUpdateReminders: Bool { true }
   func standardUserDriverShouldHandleShowingScheduledUpdate(
     _ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool
@@ -251,8 +355,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
         || (e?.domain == SUSparkleErrorDomain && e?.code == Int(SUError.noUpdateError.rawValue)))
     if probe {
       if let found, readFeed {
-        guard let url = archiveURL, url.host == "127.0.0.1", url.scheme == "http",
-          url.deletingLastPathComponent() == URL(string: feed ?? "")?.deletingLastPathComponent()
+        guard let url = archiveURL, UpdateSource.local.accepts(url, from: feed)
         else {
           fail("清单中的下载地址不属于本机目录")
           return

@@ -107,17 +107,24 @@ struct UpdateView: View {
       Text("发现新版时只在菜单中提醒。安装前会向你确认。").font(.callout).foregroundStyle(.secondary)
     }
     Card {
-      Label("本地更新目录", systemImage: "folder").font(.headline)
-      Text(service.directory.path).font(.callout).foregroundStyle(.secondary).lineLimit(2)
-        .truncationMode(.middle).textSelection(.enabled)
-      HStack {
-        Button("选择目录…") { service.choose() }
-        Button("在访达中打开") { NSWorkspace.shared.open(service.directory) }
+      Picker("更新来源", selection: Binding(get: { service.source }, set: service.setSource)) {
+        Text("GitHub Releases").tag(UpdateSource.github)
+        Text("本地目录").tag(UpdateSource.local)
+      }.pickerStyle(.segmented).disabled(service.inSession)
+      if service.source == .github {
+        Text("从 GitHub 获取 BarFold 正式版，无需登录。安装前会验证更新清单和安装包的签名。")
+          .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      } else {
+        Text(service.directory.path).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+          .truncationMode(.middle).textSelection(.enabled)
+        HStack {
+          Button("选择目录…") { service.choose() }.disabled(service.inSession)
+          Button("在访达中打开") { NSWorkspace.shared.open(service.directory) }
+        }
+        Text("解压更新套件，选择同时包含 appcast.xml 和版本 ZIP 的文件夹，再点“检查更新”。")
+          .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       }
     }
-    Text("将收到的更新套件解压，选择包含 appcast.xml 和版本 ZIP 的文件夹，再点“检查更新”。无需登录 GitHub。").foregroundStyle(
-      .secondary
-    ).fixedSize(horizontal: false, vertical: true)
   }
 }
 

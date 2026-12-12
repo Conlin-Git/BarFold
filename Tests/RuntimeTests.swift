@@ -1,4 +1,5 @@
 import AppKit
+import Sparkle
 import SwiftUI
 
 // Runs in a standalone executable with its own preferences domain. No real
@@ -151,6 +152,24 @@ import SwiftUI
   }
 
   private static func updates(_ root: URL) async throws {
+    let service = UpdateService()
+    let mayCheck = #selector(SPUUpdaterDelegate.updater(_:mayPerform:))
+    let mayProceed = #selector(SPUUpdaterDelegate.updater(_:shouldProceedWithUpdate:updateCheck:))
+    precondition(service.responds(to: mayCheck) && service.responds(to: mayProceed))
+    precondition(UpdateSource.selected(nil, directoryOverride: nil) == .github)
+    precondition(UpdateSource.selected("local", directoryOverride: nil) == .local)
+    precondition(UpdateSource.selected("github", directoryOverride: root) == .local)
+    let repository = "https://github.com/example/BarFold/releases"
+    let remote = UpdateSource.githubFeed(repository + "/latest/download/appcast.xml")
+    precondition(remote != nil)
+    precondition(UpdateSource.githubFeed("http://github.com/example/BarFold/releases/latest/download/appcast.xml") == nil)
+    precondition(UpdateSource.githubFeed("https://github.com@invalid.example/example/BarFold/releases/latest/download/appcast.xml") == nil)
+    let zip = URL(string: repository + "/download/v1.2.9/BarFold-1.2.9.zip")
+    let delta = URL(string: repository + "/download/v1.2.9/BarFold-1.2.9-from-1.2.8.delta")
+    let unrelated = URL(string: "https://github.com/other/BarFold/releases/download/v1.2.9/BarFold-1.2.9.zip")
+    precondition(UpdateSource.github.accepts(zip, from: remote))
+    precondition(UpdateSource.github.accepts(delta, from: remote))
+    precondition(!UpdateSource.github.accepts(unrelated, from: remote))
     let feed = try FolderFeed(root)
     defer { withExtendedLifetime(feed) {} }
     let (urls, handler) = AsyncStream<String?>.makeStream()
@@ -167,6 +186,11 @@ import SwiftUI
       preconditionFailure("回环监听未启动")
     }
     timeout.cancel()
+    let local = base.deletingLastPathComponent().appendingPathComponent("BarFold-1.2.9.zip")
+    precondition(UpdateSource.local.accepts(local, from: base))
+    precondition(!UpdateSource.local.accepts(zip, from: base))
+    precondition(!UpdateSource.github.accepts(local, from: remote))
+    print("PASS · GitHub 默认更新、离线目录优先、签名包来源隔离和 Sparkle 委托绑定")
     let session = URLSession(configuration: .ephemeral)
     defer { session.invalidateAndCancel() }
     func request(_ name: String, head: Bool = false, code: Int = 200) async throws -> (Data, Int) {

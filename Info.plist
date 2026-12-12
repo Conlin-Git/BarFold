@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.8</string>
+	<string>1.2.9</string>
 	<key>CFBundleVersion</key>
-	<string>13</string>
+	<string>14</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSMultipleInstancesProhibited</key>
@@ -41,6 +41,8 @@
 	<false/>
 	<key>SUEnableAutomaticChecks</key>
 	<false/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/Conlin-Git/BarFold/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>sc7J1n9ICSpt0fqG19iN2iRedKPwNVs/cDtq7B1jYSI=</string>
 	<key>SURequireSignedFeed</key>
