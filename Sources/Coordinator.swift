@@ -71,6 +71,13 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var lastStripAnchor: CGPoint?
   var closeWhenFinished = false
   var foldedBeforeSleep = false
+  // The lock screen hides our status windows but still posts display and
+  // Space changes. A scan there fails and drops the fold, so wait for unlock.
+  var screenLocked = false
+  var sessionLocked: () -> Bool = {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool
+      ?? false
+  }
   private(set) var foldAfterScan = false
   var serial = 0
   let dragToken = UUID().uuidString + ":"
@@ -160,6 +167,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     ] {
       wc.addObserver(self, selector: #selector(suspend), name: event, object: nil)
     }
+    let dc = DistributedNotificationCenter.default()
+    dc.addObserver(
+      self, selector: #selector(lockScreen), name: .init("com.apple.screenIsLocked"), object: nil)
+    dc.addObserver(
+      self, selector: #selector(unlockScreen), name: .init("com.apple.screenIsUnlocked"),
+      object: nil)
     for event in [
       NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
     ] {
@@ -271,6 +284,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   func applicationWillTerminate(_ notification: Notification) {
     NotificationCenter.default.removeObserver(self)
     NSWorkspace.shared.notificationCenter.removeObserver(self)
+    DistributedNotificationCenter.default().removeObserver(self)
     timer?.invalidate()
     positionTimer?.invalidate()
     if let localMonitor { NSEvent.removeMonitor(localMonitor) }
@@ -709,10 +723,23 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       || (state != .expanded && state != .paused)
     clear()
   }
+  @objc func lockScreen() {
+    screenLocked = true
+    suspend()
+  }
+  @objc func unlockScreen() {
+    screenLocked = false
+    screenChanged()
+  }
   @objc func screenChanged() {
     guard supported, state != .paused else {
       foldedBeforeSleep = false
       return
+    }
+    // Keep foldedBeforeSleep for the unlock. Recover if the unlock post was missed.
+    if screenLocked {
+      guard !sessionLocked() else { return }
+      screenLocked = false
     }
     // Wake, active Space and display notifications often arrive as a burst.
     // The first callback expands the markers temporarily to measure them.
@@ -748,7 +775,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         applyPermissions(trusted: trusted, captureAllowed: CGPreflightScreenCaptureAccess())
       }
     }
-    guard supported, state != .paused, !moving, !busy, state != .interacting,
+    guard supported, state != .paused, !moving, !busy, state != .interacting, !screenLocked,
       NSMenu.menuBarVisible(), let frame = entry?.button?.window?.frame
     else {
       missedEntry = false

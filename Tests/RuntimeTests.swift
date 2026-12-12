@@ -76,6 +76,29 @@ import SwiftUI
       model.expand()
       precondition(!model.foldAfterScan && !model.busy && !model.foldedBeforeSleep)
     }
+    for state in [Coordinator.State.normal, .floating, .closed, .interacting] {
+      model.state = state
+      model.sessionLocked = { true }
+      model.lockScreen()
+      for _ in 0..<5 {
+        model.screenChanged()
+        precondition(model.state == .expanded && !model.foldAfterScan && model.foldedBeforeSleep)
+      }
+      model.sessionLocked = { false }
+      model.unlockScreen()
+      precondition(!model.screenLocked && model.foldAfterScan && !model.foldedBeforeSleep)
+      model.screenChanged()
+      precondition(model.foldAfterScan)
+      model.expand()
+    }
+    // A missed unlock post must not block later screen changes.
+    model.state = .closed
+    model.lockScreen()
+    model.sessionLocked = { false }
+    model.screenChanged()
+    precondition(!model.screenLocked && model.foldAfterScan)
+    model.expand()
+    print("PASS · 锁屏期间不扫描，解锁后恢复折叠")
     try? await Task.sleep(for: .milliseconds(350))
     precondition(model.state == .expanded && !model.busy && model.message.isEmpty)
     print("PASS · 暂停时不启动扫描，休眠及连续屏幕变化保留折叠状态，手动展开取消待办")
