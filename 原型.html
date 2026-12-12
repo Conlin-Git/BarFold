@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BarFold · 菜单栏交互原型</title>
+<style>
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{margin:0;min-height:100vh;font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#18263e;background:#80c5ea;--accent:#126cdd;--muted:#465975;--line:#293d5f20;--paper:#ffffff84;--glass:#f6faffde;--over:#3064aa18}
+.wall{position:fixed;inset:0;z-index:-1;background:radial-gradient(ellipse at 76% 8%,#ffe6bf,transparent 47%),linear-gradient(143deg,#528ad6,#97d7f1 40%,#fff1d1 72%,#fd987e)}
+.wall svg{width:100%;height:100%;display:block}
+button,input,select{font:inherit;color:inherit;accent-color:var(--accent);cursor:pointer}
+button,select{border:0;border-radius:7px;padding:5px 13px;background:var(--paper);box-shadow:0 1px 3px #192c4924,0 0 0 1px var(--line)}
+button:disabled{opacity:.52;cursor:default}button:hover:not(:disabled){filter:brightness(.95)}button:active:not(:disabled){transform:translateY(1px)}
+button.flat{padding:0;box-shadow:none;background:none}button.flat:hover{background:var(--over)}button.blue,.selected{background:var(--accent)!important;color:white}
+svg{width:19px;height:19px;vertical-align:middle;flex-shrink:0}
+header,.strip,.menu,.win{backdrop-filter:blur(35px) saturate(145%);-webkit-backdrop-filter:blur(35px) saturate(145%)}
+header,.strip,.row,.brand,.badge,.nav,.slot,.heading,.mid,.controls{display:flex;align-items:center}
+header{height:32px;padding:0 19px;background:#fff6;color:#13243b;gap:18px;font-size:13px;white-space:nowrap}
+#space{align-self:stretch;flex:1}#tray,#items,#visible{display:flex;align-items:center;gap:4px}
+#tray{gap:10px}.icon{display:grid;place-items:center;width:30px;height:26px;flex-shrink:0}
+.strip,.menu{position:absolute;right:13px;top:37px;box-shadow:0 8px 28px #13294733,inset 0 0 0 1px #fff7;border-radius:12px;z-index:4;background:var(--glass)}
+.strip{padding:4px 8px;gap:6px;max-width:97vw;overflow:auto}.sep{border-left:1px solid var(--line);height:16px}
+.menu{padding:6px;min-width:212px;z-index:5;font-size:13px}.menu button.flat{display:block;width:100%;padding:5px 10px;text-align:left}.menu button.flat:hover{background:var(--accent);color:white}.menu hr{border:0;border-top:1px solid var(--line)}
+main{min-height:calc(100vh - 32px);display:grid;place-items:center;padding:68px 18px 56px}
+.win{width:min(820px,100%);display:grid;grid-template-columns:198px 1fr;background:#eff6ff91;box-shadow:0 30px 80px #132b6450,0 3px 14px #18274b22,inset 0 0 0 1px #ffffffa8;border:1px solid #182c542f;border-radius:22px;overflow:hidden}
+aside{padding:16px 12px;display:flex;flex-direction:column;border-right:1px solid var(--line)}
+.lights{display:flex;gap:8px;margin-left:5px}.lights button{width:12px;height:12px;border-radius:100%;background:#ff5d59;box-shadow:inset 0 0 0 1px #0001}.lights button:nth-child(2){background:#ffbd40}.lights button:last-child{background:#32c749}
+.brand{flex-direction:column;margin:38px 0 32px;font-weight:600;gap:4px;font-size:17px}.brand small,small,.foot{font-size:12px;color:var(--muted);font-weight:400}
+.logo,.badge{display:grid;place-items:center;color:white;background:linear-gradient(145deg,#42d5c8,#1876df 65%,#574cde);box-shadow:inset 0 1px 1px #ffffff8a,0 2px 5px #23457921}
+.logo{width:62px;height:62px;border-radius:16px;margin-bottom:6px}.logo svg{width:45px;height:45px}
+.nav{width:100%;gap:10px;padding:8px 10px!important;margin-bottom:4px;border-radius:9px;text-align:left}.badge{width:23px;height:23px;border-radius:6px}.badge svg{width:16px;height:16px}.foot{margin-top:auto;padding:14px 10px 2px}
+article{background:#f6f9ffd1;padding:30px 30px 24px;min-width:0;min-height:536px}.heading{gap:10px;margin-bottom:22px;font-weight:650;font-size:19px}.heading .badge{width:26px;height:26px}
+.card{padding:3px 18px;border:1px solid var(--line);background:var(--paper);border-radius:14px;margin-bottom:14px}
+.row{justify-content:space-between;gap:14px;min-height:50px;padding:12px 0}.row+.row,.slot+.slot{border-top:1px solid var(--line)}small{display:block;margin-top:3px}
+label{cursor:pointer}.controls{gap:7px}input{margin:0}input[type=checkbox],input[type=radio]{height:16px;width:16px;flex-shrink:0}
+input[type=range]{width:135px}output{min-width:42px;text-align:right;font-variant-numeric:tabular-nums}
+.mid{gap:14px}.mid label{display:block;flex:1;padding:12px;border-radius:11px;background:var(--over);border:1px solid transparent}.mid label:has(:checked){background:#3485ff14;border-color:#2181f8}
+.mid .controls{font-weight:600}.mid small{margin-left:23px}.caption{color:var(--muted);font-size:12px;margin:6px 3px 12px}
+.slot{padding:9px 0;gap:12px}.slot select{margin-left:auto;font-size:13px;padding:4px 6px}.slot svg{margin-left:4px}.slot b{font-weight:500}.slot[draggable]{cursor:grab}.slot.over{box-shadow:inset 0 2px var(--accent)}.grip{color:var(--muted);letter-spacing:-2px}.slot button{padding:1px 6px}
+#status{font-size:13px;margin:12px 1px;min-height:23px;color:var(--muted)}.pill{background:#1d67b1d9;color:white;padding:6px 14px;border-radius:18px;font-size:12px;text-align:center;position:absolute;bottom:12px;left:50%;transform:translateX(-50%);width:max-content;max-width:94vw}
+body{position:relative}#toast{bottom:54px;background:#152742ee;z-index:8;box-shadow:0 4px 15px #0002}
+@media(prefers-color-scheme:dark){body{color:#f6f8ff;--muted:#c5d3e5;--line:#ffffff20;--paper:#ffffff0e;--glass:#202a3dea;--over:#c1deff18;--accent:#1874dd}.wall{filter:brightness(.6)}.win{background:#152641aa;box-shadow:0 30px 75px #17284960,inset 0 0 0 1px #fff3}article{background:#192539bc}select option{background:#22304a}header{background:#13243b99;color:white}}
+@media(max-width:750px){header{padding:0 8px;gap:8px;overflow:auto}header .hide,.brand,.foot,.lights{display:none}main{padding:60px 10px 68px}.win{grid-template-columns:1fr}aside{display:block;padding:9px}nav{display:flex}.nav{font-size:12px;justify-content:center;gap:5px;padding:7px 2px!important}article{padding:20px 14px}.mid,.row,.slot{gap:7px;flex-wrap:wrap}.mid label{min-width:145px}.card{padding:3px 12px}.slot{font-size:13px}.slot svg{margin:0}.slot button{display:none}.nav .badge{display:none}input[type=range]{width:100px}}
+</style>
+<div class="wall"><svg viewBox="0 0 1440 900" preserveAspectRatio="none"><defs><linearGradient id="sky" x1="0" y1="0" x2="0.9" y2="1"><stop stop-color="#6cc2ea"/><stop offset=".52" stop-color="#3f86d9"/><stop offset="1" stop-color="#243f9f"/></linearGradient><linearGradient id="hill"><stop stop-color="#203a9e"/><stop offset="1" stop-color="#569edc"/></linearGradient></defs><path fill="#fff7e7" opacity=".45" d="M0 600Q270 250 720 420T1440 140V900H0Z"/><path fill="url(#sky)" d="M0 530C440 205 740 1080 1440 284V900H0Z"/><path fill="url(#hill)" d="M0 410C380 560 515 960 1440 520V900H0Z"/><path fill="#192674" opacity=".57" d="M0 680Q500 960 1440 673V900H0Z"/></svg></div>
+<header><b>Finder</b><span class="hide">文件　 编辑　 显示　 前往　 窗口　 帮助</span><div id="space"></div><div id="tray"><div id="items"></div><button id="trigger" class="flat icon" aria-label="BarFold" title="单击展开或收起，右键打开菜单"></button><div id="visible"></div><span id="system" class="controls"></span><span id="clock"></span></div></header>
+<div id="strip" class="strip"></div><div id="menu" class="menu" hidden></div>
+<main><section class="win" id="win"><aside><div class="lights"><button class="flat" title="关闭" onclick="closeWin()"></button><button class="flat" title="最小化" onclick="closeWin()"></button><button class="flat" title="缩放" onclick="el('win').style.width=el('win').style.width?'':'min(975px,100%)'"></button></div><div class="brand"><div class="logo"></div>BarFold<small>版本 0.1.0</small></div><nav></nav><div class="foot">个人版 · 交互原型</div></aside>
+<article><div class="heading"></div>
+<section id="general">
+<div class="card"><label class="row"><span>登录时启动</span><input type="checkbox"></label></div>
+<div class="card"><div class="mid" style="margin:14px 0"><label><span class="controls"><input type="radio" name="mode" value="bar" checked>聚合模式</span><small>在菜单栏下方显示图标</small></label><label><span class="controls"><input type="radio" name="mode" value="normal">普通模式</span><small>在原菜单栏内展开图标</small></label></div>
+<label class="row"><span>悬停时展开<small>鼠标在菜单栏空白处停留 0.5 秒</small></span><input id="hover" type="checkbox" checked></label>
+<div class="row"><span>移开后延迟收起</span><div class="controls"><input type="range" id="delay" aria-label="延迟秒数" min="0" max="5" step=".5" value="1.5" oninput="el('seconds').value=value+' 秒'"><output id="seconds">1.5 秒</output></div></div></div>
+<div class="card"><label class="row">菜单栏图标<select id="symbol"><option value="fold">折叠标记</option><option value="dots">三个圆点</option><option value="box">方框</option></select></label>
+<label class="row">浮条图标间距<select id="spacing"><option value="4">标准</option><option value="0">紧凑</option><option value="10">宽松</option></select></label></div>
+<div class="caption">单击右上角的 BarFold 图标展开或收起。右键可打开设置、检查更新。</div>
+</section>
+<section id="layout" hidden><p class="caption">拖动整行调整同组顺序，或用箭头移动。右侧可切换图标的显示位置。</p><div class="card" id="list"></div><div class="row"><small>始终隐藏的图标仅在这里显示。</small><button onclick="resetList()">恢复默认</button></div></section>
+<section id="permissions" hidden><div class="card">
+<label class="row"><span>辅助功能<small>识别、移动及点按菜单栏图标</small></span><input type="checkbox" id="ax" checked></label>
+<label class="row"><span>屏幕与系统音频录制<small>只取图标图像，不读取音频，不保存截图</small></span><input type="checkbox" id="capture" checked></label></div>
+<div class="card"><div class="row"><span id="rights"></span></div></div><p class="caption">开关用于模拟权限变化。正式版会显示系统状态，并提供前往系统设置的入口。</p></section>
+<section id="updates" hidden><div class="card"><div class="row"><div>BarFold 0.1.0<small>构建版本 1 · 个人版</small></div><button class="blue" id="check" onclick="window.check()">检查更新…</button></div><label class="row"><span>每天自动检查<small>发现新版时只在菜单里提醒，由你决定是否安装。</small></span><input type="checkbox" id="auto"></label></div>
+<div class="card"><label class="row">模拟检查结果<select id="scenario"><option>有新版本</option><option>已是最新</option><option>网络不可用</option><option>签名无效</option><option>未配置更新源</option></select></label><div id="status" role="status">尚未检查更新</div><div id="new" hidden><small>改进外接显示器上的浮条定位，修复睡眠唤醒后图标丢失。</small><div class="row"><button onclick="later()">稍后提醒</button><button class="blue" onclick="demoInstall()">安装并重新启动</button></div></div></div><p class="caption">本页仅演示更新流程，不会发起网络请求、下载文件或重新启动。</p></section>
+</article></section></main>
+<div class="pill" id="toast" role="status" hidden></div><button class="pill" onclick="page(0)">交互演示 · 试试顶部浮条或右键菜单　｜　打开设置</button>
+<script>
+const el=id=>document.getElementById(id), one=s=>document.querySelector(s)
+const paths={
+fold:'M3 6h18v12H3z M7 10l3 3 3-3 M17 10v3',
+dots:'M5 12h.4m6.6 0h.4m6.6 0h.4',box:'M4 4h16v16H4z M5 9h14',
+gear:'M10 2h4l1 3 3-1 2 3-2 3 4 1v3l-4 1 2 3-3 2-3-2-1 4h-3l-1-4-3 2-2-3 2-3-4-1v-3l4-1-2-3 3-2 3 2z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+shield:'M12 2 3 6v5q0 7 9 11 9-4 9-11V6z M8 12l3 3 5-6',
+sync:'M20 9a8.5 8.5 0 0 0-15-3L3 9m0-6v6h6 M4 15a8.5 8.5 0 0 0 15 3l2-3m0 6v-6h-6',
+cloud:'M8 18H6a4 4 0 0 1-1-8 7 7 0 0 1 14-.1A4 4 0 0 1 18 18H8z',
+cup:'M4 8h13v6q0 5-6 5H9q-5 0-5-5z M17 9h2a3 3 0 0 1 0 6h-2 M8 2v2m5-2v2',
+moon:'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12z',
+sound:'M3 9h4l5-4v14l-5-4H3z M16 8q4 4 0 8 M19 5q6 7 0 14',
+screen:'M2 4h20v13H2z M8 21h8m-4-4v4',
+search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
+wifi:'M2 8q10-9 20 0 M5 12q7-6 14 0 M8.5 16q3.5-3 7 0 M12 19h.1',
+battery:'M2 7h18v10H2z M23 11v2 M5 10h11v4H5z',
+layout:'M3 5h18v14H3z M9 5v14m3-9h6m-6 4h4',
+copy:'M8 8h12v13H8z M4 16V3h12',
+key:'M12 8a5 5 0 1 1 4 5l-8 8H3v-5z M16 8h.2'}
+const svg=k=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="'+(k==='dots'?3.6:1.8)+'" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+paths[k]+'"/></svg>'
+const tabs=[['general','通用设置','gear','#ed6165'],['layout','菜单栏布局','layout','#f59b23'],['permissions','权限','shield','#39ae82'],['updates','软件更新','sync','#3287ed']]
+const badge=t=>'<span class="badge" style="background:'+t[3]+'">'+svg(t[2])+'</span>'+t[1]
+one('nav').innerHTML=tabs.map((t,i)=>'<button class="flat nav" onclick="page('+i+')">'+badge(t)+'</button>').join('')
+one('.logo').innerHTML=svg('fold');el('system').innerHTML=svg('wifi')+svg('battery')
+function time(){el('clock').textContent=new Date().toTimeString().slice(0,5)}time();setInterval(time,15000)
+let shown=true, temp=null, leaveTimer,hoverTimer,toastTimer,pending=false,drag=null
+const names=['显示','收纳','始终隐藏'], defaults=[['cloud','云同步',1],['cup','保持唤醒',1],['screen','显示器',1],['copy','剪贴板',1],['sound','声音',1],['moon','专注模式',0],['search','搜索',0],['key','密码',2]]
+let rows
+function page(i){dismiss();el('win').hidden=false;one('.heading').innerHTML=badge(tabs[i]);tabs.forEach((t,j)=>{el(t[0]).hidden=i!==j;one('nav').children[j].classList.toggle('selected',i===j)})}
+function closeWin(){el('win').hidden=true;notify('右键点击菜单栏的 BarFold 图标可重新打开设置')}
+function notify(s){clearTimeout(toastTimer);el('toast').textContent=s;el('toast').hidden=false;toastTimer=setTimeout(()=>el('toast').hidden=true,2500)}
+function render(){
+ const isBar=one('input[name=mode]:checked').value==='bar'&&el('ax').checked
+ const icon=(r,i)=>'<button class="flat icon" aria-label="'+r[1]+'" title="'+r[1]+'" onclick="activateItem('+i+',this)">'+(el('capture').checked||r[2]===0||i===temp||!isBar?svg(r[0]):r[1][0])+'</button>'
+ const group=g=>rows.map((r,i)=>r[2]===g&&temp!==i?icon(r,i):'').join('')
+ el('visible').innerHTML=(temp===null?'':icon(rows[temp],temp))+group(0)
+ el('trigger').innerHTML=svg(el('symbol').value)
+ el('strip').hidden=!isBar||!shown;el('spacing').disabled=!isBar
+ el('strip').style.gap=el('spacing').value+'px'
+ el('strip').innerHTML=(group(1)||'<small>暂无收纳图标</small>')+'<span class="sep"></span><button class="flat icon" title="设置" aria-label="设置" onclick="page(0)">'+svg('gear')+'</button>'
+ el('items').innerHTML=shown&&!isBar?group(1):''
+ el('rights').textContent=!el('ax').checked?'已降级为手动折叠。请按住 ⌘ 拖动系统图标到分隔符左侧。':!el('capture').checked?'浮条改用文字占位。正式版优先显示应用图标，动态状态不可用。':'聚合模式可用，可显示实时图标快照。'
+ el('hover').disabled=!el('ax').checked
+}
+function resetList(){rows=defaults.map(r=>[...r]);list()}
+function list(){dismiss();let locked=!el('ax').checked
+ el('list').innerHTML=locked?'<p>启用辅助功能后可调整分组和顺序。</p>':rows.map((r,i)=>'<div class="slot" draggable="true" data-index="'+i+'"><span class="grip">⠿</span>'+svg(r[0])+'<b>'+r[1]+'</b><select aria-label="'+r[1]+'分组" onchange="rows['+i+'][2]=Number(value);list()">'+names.map((n,j)=>'<option value="'+j+'" '+(r[2]===j?'selected':'')+'>'+n+'</option>').join('')+'</select><button aria-label="上移" onclick="move('+i+','+(i-1)+')" '+(!i?'disabled':'')+'>↑</button><button aria-label="下移" onclick="move('+i+','+(i+1)+')" '+(i===rows.length-1?'disabled':'')+'>↓</button></div>').join('')
+ document.querySelectorAll('.slot').forEach((s,i)=>{s.ondragstart=e=>{drag=i;e.dataTransfer.setData('text/plain',String(i))};s.ondragover=e=>{e.preventDefault();s.classList.add('over')};s.ondragleave=()=>s.classList.remove('over');s.ondrop=e=>{e.preventDefault();if(drag!==null)move(drag,i);drag=null};s.ondragend=()=>drag=null})
+ shown=true;render()}
+function move(i,j){rows.splice(j,0,...rows.splice(i,1));list()}
+function dismiss(){clearTimeout(leaveTimer);clearTimeout(hoverTimer);let menuWasOpen=!el('menu').hidden;el('menu').hidden=true;if(temp!==null||menuWasOpen){temp=null;render()}}
+function showMenu(html,x,y){let m=el('menu');m.innerHTML=html;m.hidden=false;m.style.top=y+'px';m.style.right=Math.max(8,Math.min(innerWidth-m.offsetWidth-8,innerWidth-x-60))+'px'}
+function activateItem(i,b){clearTimeout(leaveTimer);let r=rows[i];if(r[2]===1&&el('ax').checked&&one('input[name=mode]:checked').value==='bar'){temp=i;render();b=el('visible').firstElementChild}
+ let rect=b.getBoundingClientRect();el('strip').hidden=true;showMenu('<div style="padding:6px 10px"><b>'+r[1]+'</b><small>模拟应用菜单</small></div><hr><button class="flat" onclick="dismiss();notify(\'已关闭应用菜单\');schedule()">完成</button>',rect.right,36)}
+function schedule(){clearTimeout(leaveTimer);if(el('menu').hidden)leaveTimer=setTimeout(()=>{shown=false;render()},Math.max(180,Number(el('delay').value)*1000))}
+el('trigger').onclick=()=>{let open=!el('menu').hidden;dismiss();shown=open||!shown;render()}
+el('trigger').oncontextmenu=e=>{e.preventDefault();dismiss();shown=false;render();showMenu('<button class="flat" onclick="page(0)">设置…</button><button class="flat" onclick="page(1)">菜单栏布局…</button><button class="flat" onclick="page(3);check()">'+(pending?'有新版本 0.2.0…':'检查更新…')+'</button><hr><button class="flat" onclick="dismiss();shown=true;one(\'[value=normal]\').checked=true;render()">在菜单栏中展开</button>',e.clientX,36)}
+el('space').onmouseenter=()=>{if(el('hover').checked&&!el('hover').disabled&&el('menu').hidden)hoverTimer=setTimeout(()=>{shown=true;render()},500)}
+el('space').onmouseleave=()=>clearTimeout(hoverTimer)
+for(let item of [one('header'),el('strip')]){item.addEventListener('mouseenter',()=>clearTimeout(leaveTimer));item.addEventListener('mouseleave',schedule)}
+document.addEventListener('pointerdown',e=>{if(!el('menu').hidden&&!e.target.closest('#menu,#trigger')){dismiss();schedule()}})
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){dismiss();shown=false;render()}})
+document.querySelectorAll('input[name=mode],#capture,#ax,#symbol,#spacing').forEach(e=>e.onchange=list)
+function check(){if(el('check').disabled)return;el('check').disabled=true;el('new').hidden=true;el('status').textContent='正在检查…';el('scenario').disabled=true
+ setTimeout(()=>{const n=el('scenario').selectedIndex;pending=n===0;el('new').hidden=!pending;el('check').disabled=el('scenario').disabled=false;el('status').textContent=['发现新版本 0.2.0（构建版本 2）','当前已是最新版本。','网络不可用，请稍后重试。','更新签名无效，已停止更新。','未配置更新源，请检查构建配置。'][n]},650)}
+function later(){el('new').hidden=true;el('status').textContent='已保留菜单提醒。'}
+function demoInstall(){pending=false;el('new').hidden=true;el('status').textContent='演示结束。正式版将在验证完成后安装并重启。'}
+el('scenario').onchange=()=>{pending=false;el('new').hidden=true;el('status').textContent='点击“检查更新…”查看结果。'}
+resetList();page(0)
+</script></html>

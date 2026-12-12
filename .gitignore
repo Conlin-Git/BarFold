@@ -1,0 +1,12 @@
+Build/
+Vendor/
+.DS_Store
+*.p12
+*.key
+*.mobileprovision
+*.zip
+*.dSYM
+*.delta
+*.cer
+.swiftpm/
+.build/
