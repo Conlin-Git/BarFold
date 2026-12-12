@@ -96,7 +96,7 @@ final class FolderFeed: Sendable {
 }
 
 @MainActor
-final class UpdateService: NSObject, ObservableObject, @preconcurrency SPUUpdaterDelegate,
+final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   @preconcurrency SPUStandardUserDriverDelegate
 {
   private var controller: SPUStandardUpdaterController?

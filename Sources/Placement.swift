@@ -1,11 +1,31 @@
 import AppKit
 
 extension Coordinator {
-  // The picker is the only caller. Never automatically replay a drag on launch or after a failure.
-  func place(_ item: Item, in zone: Zone) {
+  var hideCandidates: [String] {
+    guard let bounds = actualBounds(), state == .expanded, ax else { return [] }
+    return items.filter { $0.movable && bounds.zone($0.frame.midX) == .pinned }.map(\.id)
+  }
+  func hideAll() {
+    let ids = hideCandidates
+    guard let first = ids.first, let item = items.first(where: { $0.id == first }) else { return }
+    let alert = NSAlert()
+    alert.messageText = "隐藏全部可移动的常驻图标？"
+    alert.informativeText = "将依次移动 \(ids.count) 个图标到隐藏区。请暂时不要移动鼠标。遇到无法确认的图标会立即停止，已完成的移动会保留。"
+    alert.addButton(withTitle: "全部隐藏")
+    alert.addButton(withTitle: "取消")
+    guard alert.runModal() == .alertFirstButtonReturn, ids == hideCandidates else { return }
+    place(item, in: .folded, remaining: Array(ids.dropFirst()))
+  }
+
+  // Never replay a drag on launch or after a failed check.
+  func place(_ item: Item, in zone: Zone, remaining: [String] = []) {
     guard supported, ax, item.movable, !moving, !busy, state == .expanded,
-      let markers = bounds(), let main = NSScreen.screens.first
+      let main = NSScreen.screens.first
     else { return }
+    guard let markers = actualBounds() else {
+      message = "无法确认分隔位置，请按住 ⌘ 拖动图标后刷新。"
+      return
+    }
     guard markers.zone(item.frame.midX) != zone else { return }
     guard main.frame.contains(NSEvent.mouseLocation), item.frame.minX >= 0,
       item.frame.maxX < main.frame.width,
@@ -26,6 +46,7 @@ extension Coordinator {
       message = "目标超出范围，请手动分组。"
       return
     }
+    serial += 1
     let token = serial
     moving = true
     message = "正在核对位置，请暂时不要移动鼠标。"
@@ -37,7 +58,7 @@ extension Coordinator {
         ProcessInfoItem.running().filter { $0.pid == item.pid }, y: from.y)
       guard token == serial, !Task.isCancelled, AXIsProcessTrusted(), latest.contains(item),
         await discovery.hitTest(item), token == serial, !Task.isCancelled,
-        let now = bounds(), Geometry.reliableMatch(markers.a, now.a),
+        let now = actualBounds(), Geometry.reliableMatch(markers.a, now.a),
         Geometry.reliableMatch(markers.b, now.b),
         Geometry.reliableMatch(markers.entry, now.entry),
         let process = NSRunningApplication(processIdentifier: item.pid),
@@ -84,6 +105,12 @@ extension Coordinator {
       }
       message = success ? "分组已更新" : "没有确认移动成功，请按住 ⌘ 手动拖动后读取排列。"
       defaults.set(false, forKey: "pending")
+      if success, let next = remaining.first, hideCandidates.contains(next),
+        let target = result.first(where: { $0.id == next })
+      {
+        moving = false
+        place(target, in: zone, remaining: Array(remaining.dropFirst()))
+      }
     }
   }
 }

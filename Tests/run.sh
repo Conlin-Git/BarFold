@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p Build/cache
-xcrun swiftc -module-cache-path Build/cache -swift-version 6 Sources/Layout.swift Tests/main.swift -o Build/LayoutTests
+xcrun swiftc -module-cache-path Build/cache -swift-version 6 Sources/Layout.swift Sources/Interaction.swift Tests/main.swift -o Build/LayoutTests
 Build/LayoutTests
 plutil -lint Info.plist
 for f in Tools/*.sh Tests/*.sh; do bash -n "$f"; done
