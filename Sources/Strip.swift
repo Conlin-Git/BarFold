@@ -61,7 +61,8 @@ private extension Discovery {
 
 final class StripPanel: NSPanel {
   weak var owner: Coordinator?
-  private var fadeLink: CADisplayLink?
+  // CADisplayLink on macOS 14 and later. macOS 13 has no window display link and hides at once.
+  private var fadeLink: AnyObject?
   private var fadeStart: CFTimeInterval = 0
 
   func presentStrip(hover: Bool) {
@@ -75,7 +76,7 @@ final class StripPanel: NSPanel {
   func dismissStrip(animated: Bool) {
     endFade()
     guard isVisible else { return }
-    guard animated, occlusionState.contains(.visible),
+    guard animated, #available(macOS 14, *), occlusionState.contains(.visible),
       !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     else {
       orderOut(nil)
@@ -99,6 +100,7 @@ final class StripPanel: NSPanel {
 
   // Only the current presentation can finish its fade. A second click must
   // not let a stale completion hide a newly reopened panel.
+  @available(macOS 14, *)
   @objc private func fadeFrame(_ link: CADisplayLink) {
     guard link === fadeLink else { return }
     let opacity = Interaction.stripOpacity(elapsed: link.timestamp - fadeStart)
@@ -110,7 +112,7 @@ final class StripPanel: NSPanel {
   }
 
   private func endFade() {
-    fadeLink?.invalidate()
+    if #available(macOS 14, *) { (fadeLink as? CADisplayLink)?.invalidate() }
     fadeLink = nil
   }
 

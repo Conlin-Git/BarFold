@@ -290,7 +290,7 @@ import SwiftUI
           model.page = page
           let host = NSHostingView(rootView: Preferences(model: model))
           host.frame = NSRect(x: 0, y: 0, width: 860, height: 660)
-          host.safeAreaRegions = []
+          if #available(macOS 13.3, *) { host.safeAreaRegions = [] }
           host.sizingOptions = []
           host.layoutSubtreeIfNeeded()
           if page == 0 {

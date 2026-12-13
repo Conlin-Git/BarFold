@@ -105,7 +105,7 @@ rss=X.Element('rss',version='2.0');channel=X.SubElement(rss,'channel')
 X.SubElement(channel,'title').text='BarFold';item=X.SubElement(channel,'item')
 X.SubElement(item,'title').text='BarFold '+version
 X.SubElement(item,'description',{'{'+ns+'}format':'plain-text'}).text=notes.strip()
-for key,value in [('version',build),('shortVersionString',version),('minimumSystemVersion','26.0')]:
+for key,value in [('version',build),('shortVersionString',version),('minimumSystemVersion','13.0')]:
     X.SubElement(item,'{'+ns+'}'+key).text=value
 X.SubElement(item,'enclosure',{'url':base+'/'+name,'type':'application/octet-stream','length':str((out/name).stat().st_size),'{'+ns+'}edSignature':signature})
 if delta:

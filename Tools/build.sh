@@ -29,7 +29,7 @@ if [[ ! -f Build/BarFold.icns || Tools/Icon.swift -nt Build/BarFold.icns ]]; the
 fi
 cp Build/BarFold.icns "$c/Resources/"
 sources=("$PWD"/Sources/*.swift)
-(cd "$stage" && xcrun swiftc -swift-version 6 -O -wmo -num-threads 3 -g -target arm64-apple-macos26.0 -module-name BarFold -module-cache-path "$OLDPWD/Build/cache" -F "$vendor" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks "${sources[@]}" -o BarFold)
+(cd "$stage" && xcrun swiftc -swift-version 6 -O -wmo -num-threads 3 -g -target arm64-apple-macos13.0 -module-name BarFold -module-cache-path "$OLDPWD/Build/cache" -F "$vendor" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks "${sources[@]}" -o BarFold)
 [[ -d "$stage/BarFold.dSYM" ]] || dsymutil "$stage/BarFold" -o "$stage/BarFold.dSYM"
 ditto "$stage/BarFold.dSYM" "$out/BarFold.app.dSYM"
 strip -S "$stage/BarFold"

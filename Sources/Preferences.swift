@@ -317,7 +317,7 @@ private struct ExtraOptions: View {
       Text("更多设置").font(.headline)
       Toggle("布局中显示应用名称", isOn: $showItemNames)
       Toggle("普通模式左键点击图标显示菜单", isOn: $leftMenu)
-        .onChange(of: leftMenu) { model.updateSymbol() }
+        .onValueChange(of: leftMenu) { _ in model.updateSymbol() }
       Toggle("聚合模式工具条始终显示", isOn: Binding(get: { keep }, set: model.setPinned)).disabled(
         model.ordinary || !model.ax || model.moving || model.state == .paused)
       Toggle("操作图标后自动收起", isOn: $autoRehide)

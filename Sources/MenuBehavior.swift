@@ -305,7 +305,7 @@ extension Coordinator {
       alert.suppressionButton?.title = "下次不再提醒"
       alert.addButton(withTitle: "确定")
       menuOpen = true
-      NSApp.activate()
+      if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
       alert.runModal()
       menuOpen = false
       if alert.suppressionButton?.state == .on { defaults.set(true, forKey: "skipPinHint") }

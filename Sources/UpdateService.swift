@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Network
+import os
 @preconcurrency import Sparkle
 
 // Sparkle requires HTTP(S) enclosure URLs. Bind only to this Mac, on a random
@@ -298,19 +299,36 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
     // checks and reminders are handled by Sparkle without activating the app.
     ready = false
     pathCheck = Task { [weak self] in
-      let monitor = NWPathMonitor()
-      defer { monitor.cancel() }
-      for await path in monitor {
-        guard let self, !Task.isCancelled, self.source == .github else { return }
-        self.pathCheck = nil
-        self.ready = c.updater.canCheckForUpdates
-        guard path.status != .unsatisfied else {
-          self.status = "未连接网络，请联网后重试，或选择本地更新目录。"
-          return
-        }
-        if self.ready { c.checkForUpdates(nil) }
+      guard let path = await Self.firstPath(), let self, !Task.isCancelled,
+        self.source == .github
+      else { return }
+      self.pathCheck = nil
+      self.ready = c.updater.canCheckForUpdates
+      guard path.status != .unsatisfied else {
+        self.status = "未连接网络，请联网后重试，或选择本地更新目录。"
         return
       }
+      if self.ready { c.checkForUpdates(nil) }
+    }
+  }
+  // NWPathMonitor is an AsyncSequence only on macOS 14 and later.
+  private static func firstPath() async -> NWPath? {
+    let monitor = NWPathMonitor()
+    defer { monitor.cancel() }
+    if #available(macOS 14, *) {
+      for await path in monitor { return path }
+      return nil
+    }
+    let resumed = OSAllocatedUnfairLock(initialState: false)
+    return await withCheckedContinuation { continuation in
+      monitor.pathUpdateHandler = { path in
+        guard resumed.withLock({ done in
+          defer { done = true }
+          return !done
+        }) else { return }
+        continuation.resume(returning: path)
+      }
+      monitor.start(queue: .main)
     }
   }
   func feedURLString(for updater: SPUUpdater) -> String? { feed?.absoluteString }

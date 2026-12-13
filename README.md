@@ -1,6 +1,6 @@
 # BarFold
 
-适用于 Apple 芯片 Mac 和 macOS 26 的菜单栏图标管理器。支持原生展开、聚合浮条、图标分组和快捷键。系统升级到其他主版本时，仅保留设置和更新入口。
+适用于 Apple 芯片 Mac、macOS 13 或更高版本的菜单栏图标管理器。支持原生展开、聚合浮条、图标分组和快捷键。
 
 [下载最新正式版](https://github.com/Conlin-Git/BarFold/releases/latest) · [使用和构建说明](#第一次使用) · [问题反馈](https://github.com/Conlin-Git/BarFold/issues)
 
@@ -65,7 +65,7 @@ BarFold 只检查自己入口的显示位置。菜单栏可见时，如果入口
 
 ## 开发
 
-Xcode 27.2，Swift 6，部署目标 arm64 macOS 26.0。开发者工具需包含 swiftc、iconutil、ditto、codesign 和 Python 3。
+Xcode 27.2，Swift 6，部署目标 arm64 macOS 13.0。开发者工具需包含 swiftc、iconutil、ditto、codesign 和 Python 3。
 
 ```sh
 Tools/bootstrap.sh
@@ -80,7 +80,7 @@ BARFOLD_SIGN_IDENTITY=- Tools/build.sh
 可选的真机取图测试需要已授予辅助功能和屏幕录制权限。建议先展开图标，测试期间保持可见图标和屏幕配置一致。测试只输出数量、耗时和物理内存，不保存截图。
 
 ```sh
-xcrun swiftc -O -swift-version 6 -module-cache-path Build/cache Sources/Layout.swift Sources/Interaction.swift Sources/Discovery.swift Tests/IconBenchmark.swift -o Build/IconBenchmark
+xcrun swiftc -O -swift-version 6 -target arm64-apple-macos13.0 -module-cache-path Build/cache Sources/Layout.swift Sources/Interaction.swift Sources/Discovery.swift Tests/IconBenchmark.swift -o Build/IconBenchmark
 Build/IconBenchmark --stress
 ```
 

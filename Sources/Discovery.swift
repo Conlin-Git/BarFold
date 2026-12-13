@@ -380,17 +380,23 @@ enum Snapshots {
       guard !Task.isCancelled else { return nil }
       if let index {
         let window = windows[index]
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let c = SCStreamConfiguration()
-        c.showsCursor = false
-        c.capturesAudio = false
-        c.ignoreShadowsSingleWindow = true
-        c.width = max(1, Int(window.frame.width * scale))
-        c.height = max(1, Int(window.frame.height * scale))
-        if let image = try? await SCScreenshotManager.captureImage(
-          contentFilter: filter, configuration: c),
-          !Task.isCancelled, hasVisiblePixels(image)
-        {
+        let captured: CGImage?
+        if #available(macOS 14, *) {
+          let filter = SCContentFilter(desktopIndependentWindow: window)
+          let c = SCStreamConfiguration()
+          c.showsCursor = false
+          c.capturesAudio = false
+          c.ignoreShadowsSingleWindow = true
+          c.width = max(1, Int(window.frame.width * scale))
+          c.height = max(1, Int(window.frame.height * scale))
+          captured = try? await SCScreenshotManager.captureImage(
+            contentFilter: filter, configuration: c)
+        } else {
+          // macOS 13 has no SCScreenshotManager.
+          captured = CGWindowListCreateImage(
+            .null, .optionIncludingWindow, window.windowID, [.boundsIgnoreFraming, .bestResolution])
+        }
+        if let image = captured, !Task.isCancelled, hasVisiblePixels(image) {
           // A hosted window can move to a different owner while a capture
           // is in flight. A position match alone does not identify its icon.
           if window.owningApplication?.processID != item.pid {
@@ -404,10 +410,16 @@ enum Snapshots {
       guard !Task.isCancelled, let band = visibleBand, let discovery, item.unique,
         let rect = Interaction.visibleIcon(item.frame, in: band),
         await discovery.hitTest(item), !Task.isCancelled, CGPreflightScreenCaptureAccess(),
-        let image = try? await SCScreenshotManager.captureImage(in: rect),
+        let image = await Self.areaImage(rect),
         !Task.isCancelled, await discovery.hitTest(item)
       else { return nil }
       return image
+    }
+
+    private static func areaImage(_ rect: CGRect) async -> CGImage? {
+      if #available(macOS 15.2, *) { return try? await SCScreenshotManager.captureImage(in: rect) }
+      // SCScreenshotManager.captureImage(in:) requires macOS 15.2.
+      return CGWindowListCreateImage(rect, .optionOnScreenOnly, kCGNullWindowID, .bestResolution)
     }
   }
 }

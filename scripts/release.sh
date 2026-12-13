@@ -78,7 +78,7 @@ require(len(items) == 1, '清单需要且仅允许一个版本')
 item = items[0]
 require(item.findtext(ns+'shortVersionString') == version and item.findtext(ns+'version') == build,
         '清单与 Info.plist 版本不匹配')
-require(item.findtext(ns+'minimumSystemVersion') == '26.0', '清单最低系统版本错误')
+require(item.findtext(ns+'minimumSystemVersion') == '13.0', '清单最低系统版本错误')
 if notes:
     require(item.findtext('description') == Path(notes).read_text().strip(), '说明文件与已签名的清单不一致')
 full, delta = item.findall('enclosure'), item.findall(ns+'deltas/enclosure')

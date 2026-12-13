@@ -48,7 +48,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   private var positionTimer: Timer?
   private var missedEntry = false
   let updates = UpdateService()
-  let supported = ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26
+  let supported = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 13
   let defaults = UserDefaults.standard
   var autoRehide: Bool { defaults.object(forKey: "autoRehide") as? Bool ?? true }
   private let storage = URL.applicationSupportDirectory.appendingPathComponent(
@@ -937,14 +937,14 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     if !(window?.contentView is NSHostingView<Preferences>) {
       let host = NSHostingView(rootView: Preferences(model: self))
-      host.safeAreaRegions = []
+      if #available(macOS 13.3, *) { host.safeAreaRegions = [] }
       host.sizingOptions = []
       window?.contentView = host
       window?.setContentSize(NSSize(width: 860, height: 660))
     }
     if window?.isMiniaturized == true { window?.deminiaturize(nil) }
     window?.makeKeyAndOrderFront(nil)
-    NSApp.activate()
+    if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
   }
   @objc func toggle(_ sender: NSStatusBarButton) {
     // A click means the session is unlocked even if the unlock post was missed.

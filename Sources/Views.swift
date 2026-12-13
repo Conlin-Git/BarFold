@@ -53,7 +53,7 @@ struct StripView: View {
                 }
               }
             }
-          }.onChange(of: strip.focused) { _, value in if value >= 0 { reader.scrollTo(value) } }
+          }.onValueChange(of: strip.focused) { value in if value >= 0 { reader.scrollTo(value) } }
         }
       }
       Button {
@@ -78,7 +78,7 @@ struct StripView: View {
       )
       .clipShape(RoundedRectangle(cornerRadius: 15))
       .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.12)))
-      .onChange(of: gap) { model?.fitStrip() }
+      .onValueChange(of: gap) { _ in model?.fitStrip() }
   }
 }
 
@@ -205,8 +205,18 @@ struct LayoutTable: View {
           Text("正在识别菜单栏图标…").foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if model.items.isEmpty {
-          ContentUnavailableView(
-            "暂未识别到图标", systemImage: "menubar.rectangle", description: Text("请先展开图标，点击刷新。"))
+          if #available(macOS 14, *) {
+            ContentUnavailableView(
+              "暂未识别到图标", systemImage: "menubar.rectangle", description: Text("请先展开图标，点击刷新。"))
+          } else {
+            // ContentUnavailableView requires macOS 14.
+            VStack(spacing: 8) {
+              Image(systemName: "menubar.rectangle").font(.system(size: 40))
+                .foregroundStyle(.secondary)
+              Text("暂未识别到图标").font(.title2.bold())
+              Text("请先展开图标，点击刷新。").foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+          }
         } else {
           ScrollView {
             LazyVStack(spacing: 2) {
@@ -339,5 +349,18 @@ struct LayoutTable: View {
         }
       }.frame(width: shortcutWidth, height: 24)
     }.frame(height: 24)
+  }
+}
+
+extension View {
+  // The two-parameter onChange requires macOS 14; macOS 13 has only the deprecated form.
+  @ViewBuilder func onValueChange<V: Equatable>(
+    of value: V, perform action: @escaping (V) -> Void
+  ) -> some View {
+    if #available(macOS 14, *) {
+      onChange(of: value) { _, new in action(new) }
+    } else {
+      onChange(of: value, perform: action)
+    }
   }
 }
