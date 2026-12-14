@@ -39,7 +39,7 @@ extension Coordinator {
       return
     }
     guard neighbor != nil || markers.zone(item.frame.midX) != zone else { return }
-    guard main.frame.contains(NSEvent.mouseLocation), item.frame.minX >= 0,
+    guard item.frame.minX >= 0,
       item.frame.maxX < main.frame.width,
       item.frame.minY >= 0, item.frame.minY < main.safeAreaInsets.top + 32
     else {
@@ -100,7 +100,8 @@ extension Coordinator {
         process.bundleIdentifier == item.bundle,
         NSEvent.pressedMouseButtons == 0,
         NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-        NSEvent.mouseLocation == initial, let source = CGEventSource(stateID: .combinedSessionState)
+        hypot(NSEvent.mouseLocation.x - initial.x, NSEvent.mouseLocation.y - initial.y) <= 10,
+        let source = CGEventSource(stateID: .combinedSessionState)
       else {
         if token == serial { message = "位置或输入已变化，已取消分组。" }
         return

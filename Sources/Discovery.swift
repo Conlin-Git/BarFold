@@ -140,7 +140,7 @@ actor Discovery {
     for p in processes where !backoff.skips(p) {
       if Task.isCancelled { return [] }
       result += autoreleasepool {
-        nodes(p).map(\.item).filter { abs($0.frame.midY - y) < 8 }
+        nodes(p).map(\.item).filter { abs($0.frame.midY - y) < 16 }
       }
     }
     let groups = Dictionary(grouping: result, by: \.id)

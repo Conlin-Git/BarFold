@@ -138,62 +138,64 @@ struct Preferences: View {
         symbol: "film.fill", top: Color(red: 1, green: 0.72, blue: 0.83),
         bottom: Color(red: 0.92, green: 0.36, blue: 0.81))
     ),
-    (6, "推荐 Apps", SettingsTile(symbol: "star.fill", top: .yellow, bottom: .orange)),
-    (7, "免费 Apps", SettingsTile(symbol: "app.badge", top: .cyan, bottom: .blue)),
-    (5, "联系我们", SettingsTile(symbol: "person.2.fill", top: .pink, bottom: .purple)),
     (2, "权限", SettingsTile(symbol: "checkmark.shield.fill", top: .mint, bottom: .green)),
     (3, "软件更新", SettingsTile(symbol: "arrow.triangle.2.circlepath", top: .indigo, bottom: .purple)),
   ]
   var body: some View {
-    HStack(spacing: 0) {
-      sidebar
-      ZStack(alignment: .top) {
-        pageContent.frame(width: 600, height: 660, alignment: .top)
-        if model.supported {
-          HStack(spacing: 0) {
-            if model.busy || model.moving { ProgressView().controlSize(.small) }
-            if !model.menuFeedback.isEmpty {
-              Text(model.menuFeedback).font(.caption)
-            }
-            Spacer()
-            if model.state != .paused && model.page < 2 && !model.aggregationPending {
-              let open =
-                model.state == .floating || model.state == .normal || model.state == .interacting
-              let expanded = model.state == .expanded
-              toolbarButton(open ? "隐藏" : "显示", symbol: open ? "eye.slash" : "eye") {
-                model.performToolbarAction(.preview)
+    ZStack {
+      SettingsBackdrop().ignoresSafeArea()
+      HStack(spacing: 0) {
+        sidebar
+        ZStack(alignment: .top) {
+          pageContent.frame(width: 600, height: 660, alignment: .top)
+          if model.supported {
+            HStack(spacing: 0) {
+              if model.busy || model.moving { ProgressView().controlSize(.small) }
+              if !model.menuFeedback.isEmpty {
+                Text(model.menuFeedback).font(.caption)
               }
-              .onGeometryChange(for: CGRect.self) {
-                $0.frame(in: .global)
-              } action: {
-                model.previewButtonFrame = $0
+              Spacer()
+              if model.state != .paused && model.page < 2 && !model.aggregationPending {
+                let open =
+                  model.state == .floating || model.state == .normal || model.state == .interacting
+                let expanded = model.state == .expanded
+                toolbarButton(open ? "隐藏" : "显示", symbol: open ? "eye.slash" : "eye") {
+                  model.performToolbarAction(.preview)
+                }
+                .onGeometryChange(for: CGRect.self) {
+                  $0.frame(in: .global)
+                } action: {
+                  model.previewButtonFrame = $0
+                }
+                .onDisappear { model.previewButtonFrame = .zero }
+                .disabled(model.busy || model.moving)
+                toolbarButton(
+                  expanded ? "收起图标" : "展开全部",
+                  symbol: expanded ? "arrow.right.to.line" : "arrow.left.to.line"
+                ) {
+                  model.performToolbarAction(.toggleAll)
+                }
+                .disabled(model.busy || model.moving)
               }
-              .onDisappear { model.previewButtonFrame = .zero }
-              .disabled(model.busy || model.moving)
-              toolbarButton(
-                expanded ? "收起图标" : "展开全部",
-                symbol: expanded ? "arrow.right.to.line" : "arrow.left.to.line"
-              ) {
-                model.performToolbarAction(.toggleAll)
-              }
-              .disabled(model.busy || model.moving)
-            }
-            toolbarButton("更多设置", symbol: "ellipsis.circle") { extras.toggle() }
-              .popover(isPresented: $extras, arrowEdge: .bottom) { ExtraOptions(model: model) }
-          }.frame(width: 612, height: 25).padding(.top, 10)
-        }
-        if !model.message.isEmpty && model.page != 3 {
-          HStack {
-            Text(model.message).font(.callout).lineLimit(2).fixedSize(
-              horizontal: false, vertical: true)
-            Button("关闭提示", systemImage: "xmark.circle.fill") { model.message = "" }
-              .labelStyle(.iconOnly).buttonStyle(.plain)
-          }.padding(8).frame(maxWidth: 408)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9)).padding(.top, 3)
-        }
-      }.frame(width: 660, height: 660)
+              toolbarButton("更多设置", symbol: "ellipsis.circle") { extras.toggle() }
+                .popover(isPresented: $extras, arrowEdge: .bottom) { ExtraOptions(model: model) }
+            }.frame(width: 612, height: 25).padding(.top, 10)
+          }
+          if !model.message.isEmpty && model.page != 3 {
+            HStack {
+              Text(model.message).font(.callout).lineLimit(2).fixedSize(
+                horizontal: false, vertical: true)
+              Button {
+                model.message = ""
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+              }.buttonStyle(.plain).accessibilityLabel("关闭提示")
+            }.padding(8).frame(maxWidth: 408)
+              .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9)).padding(.top, 3)
+          }
+        }.frame(width: 660, height: 660)
+      }
     }.frame(width: 860, height: 660)
-      .background(SettingsBackdrop())
       .tint(SettingsStyle.blue).ignoresSafeArea()
   }
   private func toolbarButton(_ title: String, symbol: String, action: @escaping () -> Void)
@@ -216,16 +218,11 @@ struct Preferences: View {
       VStack(spacing: 5) {
         ForEach(pages, id: \.id) { page in
           let selected = page.id == model.page
-          let opensStore = page.id == 6 || page.id == 7
           Button {
-            switch page.id {
-            case 1: model.editLayout()
-            case 6:
-              if let url = URL(string: "https://apps.apple.com/cn/mac") {
-                NSWorkspace.shared.open(url)
-              }
-            case 7: model.freeApps()
-            default: model.navigate(page.id)
+            if page.id == 1 {
+              model.editLayout()
+            } else {
+              model.navigate(page.id)
             }
           } label: {
             HStack(spacing: 8) {
@@ -233,10 +230,6 @@ struct Preferences: View {
               Text(page.title).font(.system(size: 13, weight: .semibold))
               Spacer()
               if page.id == 2 && !model.ax { Image(systemName: "exclamationmark.circle") }
-              if opensStore {
-                Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.secondary)
-                  .accessibilityHidden(true)
-              }
             }.padding(.leading, 16.5).padding(.trailing, 10).frame(width: 185, height: 29)
               .foregroundStyle(selected ? Color.white : Color.primary.opacity(0.94))
               .background(
@@ -245,7 +238,6 @@ struct Preferences: View {
               .contentShape(Rectangle())
           }.buttonStyle(.plain)
             .accessibilityAddTraits(selected ? [.isSelected] : [])
-            .accessibilityHint(opensStore ? "在 App Store 中打开" : "")
             .disabled(model.moving)
         }
       }.padding(.top, 38.5)
@@ -285,7 +277,6 @@ struct Preferences: View {
         }
         switch model.page {
         case 2: PermissionCards(model: model)
-        case 5: SupportCards(model: model)
         default:
           UpdateView(service: model.updates, version: model.version + " (" + model.build + ")")
         }
@@ -356,38 +347,6 @@ private struct ExtraOptions: View {
   }
 }
 
-private struct SupportCards: View {
-  @ObservedObject var model: Coordinator
-  @State private var topic: LearningTopic?
-  var body: some View {
-    Card {
-      Label("BarFold 用户支持", systemImage: "bubble.left.and.bubble.right").font(.headline)
-      Text("反馈时请说明使用的模式、触发方式和复现步骤。打开 GitHub 后需要登录有项目访问权限的账号。")
-        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      HStack {
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        Text(
-          "BarFold \(model.version) (\(model.build)) · macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
-        )
-        .font(.callout).textSelection(.enabled)
-        Spacer()
-        Button("问题反馈 ↗") { model.feedback() }.buttonStyle(SettingsAction(width: 116))
-      }
-    }
-    Card {
-      Label("自助排查", systemImage: "questionmark.circle").font(.headline)
-      Text("如果图标没出现、无法移动或菜单没有收起，可以先检查权限和分组。")
-        .foregroundStyle(.secondary)
-      HStack {
-        Button("常见问题") { topic = .faq }
-        Button("权限设置教程") { topic = .permissions }
-        Button("查看权限") { model.navigate(2) }
-      }
-    }
-    .sheet(item: $topic) { LearningSheet(topic: $0, hub: model.shortcuts) }
-  }
-}
-
 private struct PermissionCards: View {
   @ObservedObject var model: Coordinator
   @State private var topic: LearningTopic?
@@ -437,11 +396,15 @@ private struct SettingsRadios: NSViewRepresentable {
   }
   func makeNSView(context: Context) -> Group {
     let view = Group()
+    view.select = select
     for (i, title) in titles.enumerated() {
       let button = NSButton(
         radioButtonWithTitle: title, target: view, action: #selector(Group.pick))
       button.font = .systemFont(ofSize: 13, weight: .medium)
       button.tag = i
+      button.isEnabled = enabled
+      button.state = i == selection ? .on : .off
+      button.refusesFirstResponder = true
       button.sizeToFit()
       button.frame.origin = CGPoint(x: 0, y: 10 + spacing * CGFloat(i) - button.frame.height / 2)
       view.addSubview(button)
@@ -564,7 +527,7 @@ private struct GeneralSettings: View {
         }
         Text(model.spacing.rawValue)
       }.settingsMenuLabel()
-    }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+    }.menuStyle(.borderlessButton).menuIndicator(.hidden)
       .accessibilityLabel("菜单栏图标间隙").accessibilityValue(model.spacing.rawValue)
       .disabled(!model.supported)
   }
@@ -595,7 +558,7 @@ private struct GeneralSettings: View {
             .foregroundStyle(SettingsStyle.blue)
         }
       }.settingsMenuLabel()
-    }.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+    }.menuStyle(.borderlessButton).menuIndicator(.hidden)
       .accessibilityLabel("BarFold 菜单栏图标")
       .accessibilityValue(Self.iconNames[model.symbolName] ?? model.symbolName)
   }

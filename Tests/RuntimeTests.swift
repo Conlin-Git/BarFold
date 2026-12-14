@@ -285,7 +285,7 @@ import SwiftUI
         "normal": normal, "autoRehide": !model.ax, "trigger": trigger.rawValue,
       ])
       precondition(model.autoRehide == !model.ax)
-      for page in 0...5 {
+      for page in 0...4 {
         autoreleasepool {
           model.page = page
           let host = NSHostingView(rootView: Preferences(model: model))

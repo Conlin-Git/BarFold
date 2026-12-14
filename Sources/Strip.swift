@@ -26,7 +26,7 @@ extension Layout {
     guard before.collapsed, after.collapsed, before.matches(after) else { return [] }
     let confirmed = additions.filter { item in
       let frame = item.frame
-      guard item.unique, !frame.isEmpty, abs(frame.midY - after.entry.midY) < 8,
+      guard item.unique, !frame.isEmpty, abs(frame.midY - after.entry.midY) < 16,
         !frame.intersects(after.entry) else { return false }
       return frame.maxX <= after.a.minX + 1 || frame.minX >= after.b.maxX - 1
         || (frame.minX >= after.a.maxX - 1 && frame.maxX <= after.b.minX + 1)
@@ -207,7 +207,11 @@ extension Coordinator {
     p.hasShadow = true
     p.animationBehavior = .none
     p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-    p.contentView = NSHostingView(rootView: StripView(model: self, strip: strip))
+    let host = NSHostingView(rootView: StripView(model: self, strip: strip))
+    host.autoresizingMask = [.width, .height]
+    if #available(macOS 13.3, *) { host.safeAreaRegions = [] }
+    host.sizingOptions = []
+    p.contentView = host
   }
   func fitStrip() {
     guard let point = lastStripAnchor,
@@ -224,7 +228,7 @@ extension Coordinator {
       top: max(
         screen.safeAreaInsets.top, NSStatusBar.system.thickness,
         screen.frame.maxY - screen.visibleFrame.maxY))
-    if panel?.frame != rect { panel?.setFrame(rect, display: false) }
+    if panel?.frame != rect { panel?.setFrame(rect, display: true) }
   }
 
   // Read the actual collapsed windows in the same coordinates as AX. Saved

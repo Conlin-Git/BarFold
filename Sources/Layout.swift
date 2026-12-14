@@ -70,8 +70,10 @@ struct Boundaries: Sendable {
   let b: CGRect
   let entry: CGRect
   var valid: Bool {
-    a.width > 0 && b.width > 0 && a.maxX <= b.minX + 1 && b.maxX <= entry.minX + 1
-      && abs(a.midY - b.midY) < 4 && abs(b.midY - entry.midY) < 4
+    a.width > 0 && b.width > 0 && entry.width > 0
+      && a.midX < b.midX && b.midX < entry.midX
+      && a.maxX <= b.minX + 4 && b.maxX <= entry.minX + 4
+      && abs(a.midY - b.midY) < 6 && abs(b.midY - entry.midY) < 6
   }
   func zone(_ x: CGFloat) -> Zone {
     x < a.minX ? .hidden : (x < b.minX ? .folded : .pinned)

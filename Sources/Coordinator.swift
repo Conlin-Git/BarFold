@@ -207,8 +207,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         message = "上次操作未完成，请核对排列后再收起。"
         defaults.set(false, forKey: "pending")
       }
-      show(0)
       defaults.set(true, forKey: "welcomed")
+      // Defer the initial window presentation by one runloop turn so AppKit
+      // finishes launch setup before switching activation policy and laying out SwiftUI.
+      DispatchQueue.main.async { [weak self] in
+        self?.show(0)
+      }
     } else if supported && state != .paused {
       rescanSoon(close: true)
     }
@@ -809,7 +813,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     // Reuse the low-frequency timer. Never poll login items on this path.
     if !moving && (!ordinary || ax || layoutSession || page == 2 && window?.isVisible == true) {
       let trusted = AXIsProcessTrusted()
-      if trusted != ax {
+      let captureAllowed =
+        (page == 2 && window?.isVisible == true) ? CGPreflightScreenCaptureAccess() : capture
+      if trusted != ax || captureAllowed != capture {
         applyPermissions(trusted: trusted, captureAllowed: CGPreflightScreenCaptureAccess())
       }
     }
@@ -887,11 +893,13 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       guard !Task.isCancelled, state == .expanded else { return }
       if scan { updatePermissions(checkLogin: false) }
       guard !Task.isCancelled, state == .expanded else { return }
+      normalizeRoles()
       var previous = actualBounds()
       for _ in 0..<6 {
         if !scan && previous != nil { break }
         try? await Task.sleep(for: .milliseconds(45))
         guard !Task.isCancelled, state == .expanded else { return }
+        if previous == nil { normalizeRoles() }
         let current = actualBounds()
         if let current, previous?.matches(current) == true { break }
         previous = current
@@ -920,7 +928,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   func show(_ tab: Int) {
     // Only the settings window owns a Dock presence. A floating strip is an accessory.
-    if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    let becameRegular = NSApp.activationPolicy() != .regular
+    if becameRegular { NSApp.setActivationPolicy(.regular) }
     navigate(tab)
     if window == nil {
       let w = NSWindow(
@@ -931,20 +940,35 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       w.delegate = self
       w.titleVisibility = .hidden
       w.titlebarAppearsTransparent = true
+      w.isMovableByWindowBackground = true
       w.isReleasedWhenClosed = false
       w.center()
       window = w
     }
     if !(window?.contentView is NSHostingView<Preferences>) {
       let host = NSHostingView(rootView: Preferences(model: self))
+      host.frame = NSRect(x: 0, y: 0, width: 860, height: 660)
+      host.autoresizingMask = [.width, .height]
       if #available(macOS 13.3, *) { host.safeAreaRegions = [] }
       host.sizingOptions = []
       window?.contentView = host
       window?.setContentSize(NSSize(width: 860, height: 660))
+      host.layoutSubtreeIfNeeded()
     }
     if window?.isMiniaturized == true { window?.deminiaturize(nil) }
     window?.makeKeyAndOrderFront(nil)
     if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+    if becameRegular {
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let window = self.window, window.isVisible else { return }
+        window.makeKeyAndOrderFront(nil)
+        if #available(macOS 14, *) {
+          NSApp.activate()
+        } else {
+          NSApp.activate(ignoringOtherApps: true)
+        }
+      }
+    }
   }
   @objc func toggle(_ sender: NSStatusBarButton) {
     // A click means the session is unlocked even if the unlock post was missed.
@@ -1024,7 +1048,6 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     menu.addItem(.separator())
     add("问题反馈", #selector(feedback))
-    add("更多免费 Apps", #selector(freeApps))
     add(updates.available.map { "有新版本 " + $0 + "…" } ?? "检查更新…", #selector(updateMenu))
     menu.addItem(.separator())
     add("退出 BarFold", #selector(quit), "q")
@@ -1056,11 +1079,6 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   @objc func feedback() {
     if let url = URL(string: "https://github.com/Conlin-Git/BarFold/issues/new") {
-      NSWorkspace.shared.open(url)
-    }
-  }
-  @objc func freeApps() {
-    if let url = URL(string: "https://apps.apple.com/cn/mac/charts/36?chart=top-free") {
       NSWorkspace.shared.open(url)
     }
   }

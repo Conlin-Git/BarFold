@@ -131,7 +131,7 @@ struct UpdateView: View {
 extension Coordinator {
   func renderSettings() {
     do {
-      for i in 0...5 {
+      for i in 0...4 {
         page = i
         let view = NSHostingView(rootView: Preferences(model: self))
         view.frame = NSRect(x: 0, y: 0, width: 860, height: 660)
