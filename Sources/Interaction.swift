@@ -27,6 +27,15 @@ struct Interaction {
     min(1, max(0, 1 - elapsed / stripFade))
   }
 
+  // NSStatusBar.thickness stays 22 while the menu bar itself can be taller,
+  // for example 30 points on macOS 26. The visible frame starts below the bar.
+  static func menuBarHeight(
+    screen: CGRect, visible: CGRect, safeTop: CGFloat, thickness: CGFloat
+  ) -> CGFloat {
+    let measured = screen.maxY - visible.maxY
+    return max(safeTop, thickness, measured.isFinite && measured < 100 ? measured : 0)
+  }
+
   static func inMenuBar(_ point: CGPoint, screen: CGRect, height: CGFloat) -> Bool {
     // AppKit can report the exact top edge, which CGRect.contains excludes.
     point.x >= screen.minX && point.x < screen.maxX

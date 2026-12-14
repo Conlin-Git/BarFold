@@ -204,6 +204,18 @@ for point in [
 ] {
   precondition(!Interaction.inMenuBar(point, screen: topScreen, height: 33))
 }
+// macOS 26 外接屏实测：菜单栏 30 点，NSStatusBar.thickness 仍为 22。
+let external = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+func barHeight(_ visibleTop: CGFloat, safeTop: CGFloat = 0) -> CGFloat {
+  Interaction.menuBarHeight(
+    screen: external, visible: CGRect(x: 0, y: 0, width: 1920, height: visibleTop),
+    safeTop: safeTop, thickness: 22)
+}
+precondition(barHeight(1050) == 30 && barHeight(1056) == 24 && barHeight(1047, safeTop: 32) == 33)
+precondition(barHeight(1080) == 22 && barHeight(1080, safeTop: 32) == 32)
+precondition(barHeight(.infinity) == 22 && barHeight(500) == 22)
+precondition(Interaction.inMenuBar(CGPoint(x: 900, y: 1052), screen: external, height: barHeight(1050)))
+precondition(!Interaction.inMenuBar(CGPoint(x: 900, y: 1049), screen: external, height: barHeight(1050)))
 precondition(Interaction.normalLeaveDelay == 0.2)
 precondition(Interaction.stripFade == 0.15)
 for (time, opacity) in [(-0.01, 1.0), (0, 1), (0.0375, 0.75), (0.075, 0.5), (0.15, 0), (0.2, 0)] {

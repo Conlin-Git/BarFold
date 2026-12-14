@@ -13,23 +13,62 @@ struct Shortcut: Codable, Equatable {
     return modifiers & base != 0 && modifiers & ~(base | UInt32(shiftKey)) == 0
       && code <= UInt16.max && !label.isEmpty
   }
+  private static let symbols: [(flag: NSEvent.ModifierFlags, mask: Int, prefix: String)] = [
+    (.control, controlKey, "⌃"), (.option, optionKey, "⌥"), (.shift, shiftKey, "⇧"),
+    (.command, cmdKey, "⌘"),
+  ]
+  // AppKit reports function and navigation keys as private-use characters and
+  // Tab or Return as control characters. Name these keys by their key code.
+  static let keyNames: [Int: String] = [
+    kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4", kVK_F5: "F5", kVK_F6: "F6",
+    kVK_F7: "F7", kVK_F8: "F8", kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
+    kVK_F13: "F13", kVK_F14: "F14", kVK_F15: "F15", kVK_F16: "F16", kVK_F17: "F17",
+    kVK_F18: "F18", kVK_F19: "F19", kVK_F20: "F20",
+    kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
+    kVK_Home: "↖", kVK_End: "↘", kVK_PageUp: "⇞", kVK_PageDown: "⇟",
+    kVK_Tab: "⇥", kVK_Return: "↩", kVK_ANSI_KeypadEnter: "⌅", kVK_Space: "空格",
+    kVK_Delete: "⌫", kVK_ForwardDelete: "⌦", kVK_Escape: "⎋",
+  ]
+  static func printable(_ scalar: Unicode.Scalar) -> Bool {
+    !(0...0x1F).contains(scalar.value) && scalar.value != 0x7F
+      && !(0xF700...0xF8FF).contains(scalar.value)
+  }
+  private init(code: UInt32, modifiers: UInt32, label: String) {
+    self.code = code
+    self.modifiers = modifiers
+    self.label = label
+  }
   init?(_ event: NSEvent) {
     let flags = event.modifierFlags
-    guard !flags.intersection([.control, .command, .option]).isEmpty,
-      let char = event.charactersIgnoringModifiers?.uppercased(), char.count == 1
-    else { return nil }
+    guard !flags.intersection([.control, .command, .option]).isEmpty else { return nil }
+    let key: String
+    if let special = Self.keyNames[Int(event.keyCode)] {
+      key = special
+    } else {
+      // charactersIgnoringModifiers keeps the effect of Shift. Label ⇧⌘1 as 1, not !.
+      guard
+        let char = (event.characters(byApplyingModifiers: []) ?? event.charactersIgnoringModifiers)?
+          .uppercased(), char.count == 1
+      else { return nil }
+      key = char.unicodeScalars.allSatisfy(Self.printable) ? char : "键码 \(event.keyCode)"
+    }
     var bits: UInt32 = 0
     var name = ""
-    for (flag, mask, prefix) in [
-      (NSEvent.ModifierFlags.control, controlKey, "⌃"), (.option, optionKey, "⌥"),
-      (.shift, shiftKey, "⇧"), (.command, cmdKey, "⌘"),
-    ] where flags.contains(flag) {
-      bits |= UInt32(mask)
-      name += prefix
+    for symbol in Self.symbols where flags.contains(symbol.flag) {
+      bits |= UInt32(symbol.mask)
+      name += symbol.prefix
     }
     code = UInt32(event.keyCode)
     modifiers = bits
-    label = name + (char == " " ? "空格" : char)
+    label = name + key
+  }
+  // Earlier versions saved the private-use or control character of a special key.
+  var repaired: Shortcut {
+    guard let key = Self.keyNames[Int(code)],
+      label.unicodeScalars.contains(where: { !Self.printable($0) })
+    else { return self }
+    let prefix = Self.symbols.filter { modifiers & UInt32($0.mask) != 0 }.map(\.prefix).joined()
+    return Shortcut(code: code, modifiers: modifiers, label: prefix + key)
   }
 }
 
@@ -73,6 +112,7 @@ struct Shortcut: Codable, Equatable {
       let entries = try? JSONDecoder().decode([String: Shortcut].self, from: bytes)
     {
       keys = entries.filter { !$0.key.hasPrefix("session:") && $0.value.canRegister }
+        .mapValues(\.repaired)
     }
   }
   // Carbon delivers an existing binding before NSButton.keyDown. Route it

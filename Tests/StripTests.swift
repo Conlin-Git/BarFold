@@ -87,6 +87,36 @@ import SwiftUI
       characters: "j", charactersIgnoringModifiers: "j", isARepeat: false, keyCode: 38)!
     let combo = Shortcut(event)!
     precondition(combo.label == "⌥⌘J" && combo.canRegister)
+    // The current keyboard layout translates each key, as in a real recording.
+    func recorded(_ code: Int, _ flags: CGEventFlags) -> Shortcut? {
+      let cg = CGEvent(
+        keyboardEventSource: CGEventSource(stateID: .privateState), virtualKey: CGKeyCode(code),
+        keyDown: true)!
+      cg.flags = flags
+      return NSEvent(cgEvent: cg).flatMap { Shortcut($0) }
+    }
+    let ctrlOpt: CGEventFlags = [.maskControl, .maskAlternate]
+    for (code, flags, label) in [
+      (kVK_F5, ctrlOpt, "⌃⌥F5"), (kVK_F1, CGEventFlags.maskCommand, "⌘F1"),
+      (kVK_F20, ctrlOpt, "⌃⌥F20"), (kVK_LeftArrow, ctrlOpt, "⌃⌥←"), (kVK_UpArrow, ctrlOpt, "⌃⌥↑"),
+      (kVK_Home, ctrlOpt, "⌃⌥↖"), (kVK_PageDown, ctrlOpt, "⌃⌥⇟"), (kVK_Tab, ctrlOpt, "⌃⌥⇥"),
+      (kVK_Return, ctrlOpt, "⌃⌥↩"), (kVK_ANSI_KeypadEnter, ctrlOpt, "⌃⌥⌅"),
+      (kVK_Space, ctrlOpt, "⌃⌥空格"), (kVK_ANSI_1, [.maskCommand, .maskShift], "⇧⌘1"),
+      (kVK_ANSI_Slash, [.maskCommand, .maskShift], "⇧⌘/"),
+      (kVK_ANSI_K, [.maskCommand, .maskShift], "⇧⌘K"),
+    ] {
+      let shortcut = recorded(code, flags)
+      precondition(
+        shortcut?.label == label && shortcut?.code == UInt32(code) && shortcut?.canRegister == true,
+        "快捷键标签 \(label) 实际为 \(shortcut?.label ?? "nil")")
+      precondition(shortcut?.label.unicodeScalars.allSatisfy(Shortcut.printable) == true)
+    }
+    precondition(recorded(kVK_ANSI_J, []) == nil && recorded(kVK_F5, .maskShift) == nil)
+    let legacyData = Data(
+      "{\"code\":\(kVK_F5),\"modifiers\":\(controlKey | optionKey),\"label\":\"⌃⌥\u{F708}\"}".utf8)
+    let legacy = try! JSONDecoder().decode(Shortcut.self, from: legacyData)
+    precondition(legacy.repaired.label == "⌃⌥F5" && legacy.repaired.code == legacy.code)
+    precondition(combo.repaired == combo)
     hub.bind("first", combo, save: false)
     for flags in [0, shiftKey] {
       let payload = Data("{\"code\":0,\"modifiers\":\(flags),\"label\":\"A\"}".utf8)

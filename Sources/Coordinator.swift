@@ -99,9 +99,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var visibleUntil: Date?
   var menuBand: CGRect? {
     guard let main = NSScreen.screens.first, NSMenu.menuBarVisible() else { return nil }
-    return CGRect(
-      x: 0, y: 0, width: main.frame.width,
-      height: max(main.safeAreaInsets.top, NSStatusBar.system.thickness))
+    return CGRect(x: 0, y: 0, width: main.frame.width, height: main.menuBarHeight)
   }
   private let positionNote = "菜单栏入口不可见，已展开图标。请在系统设置中检查 BarFold 的显示位置。"
 

@@ -182,9 +182,7 @@ extension Coordinator {
   }
   func menuScreen(_ point: NSPoint) -> NSScreen? {
     NSScreen.screens.first { screen in
-      Interaction.inMenuBar(
-        point, screen: screen.frame,
-        height: max(screen.safeAreaInsets.top, NSStatusBar.system.thickness))
+      Interaction.inMenuBar(point, screen: screen.frame, height: screen.menuBarHeight)
     }
   }
   // Query only the menu strip. Avoid hit-testing over titles, status items, notches and system controls.
@@ -192,7 +190,7 @@ extension Coordinator {
     guard let primary = NSScreen.screens.first, NSMenu.menuBarVisible() else { return false }
     let band = CGRect(
       x: screen.frame.minX, y: primary.frame.maxY - screen.frame.maxY, width: screen.frame.width,
-      height: max(screen.safeAreaInsets.top, NSStatusBar.system.thickness))
+      height: screen.menuBarHeight)
     let cg = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
     let now = ProcessInfo.processInfo.systemUptime
     let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -310,6 +308,14 @@ extension Coordinator {
       menuOpen = false
       if alert.suppressionButton?.state == .on { defaults.set(true, forKey: "skipPinHint") }
     }
+  }
+}
+
+extension NSScreen {
+  var menuBarHeight: CGFloat {
+    Interaction.menuBarHeight(
+      screen: frame, visible: visibleFrame, safeTop: safeAreaInsets.top,
+      thickness: NSStatusBar.system.thickness)
   }
 }
 
