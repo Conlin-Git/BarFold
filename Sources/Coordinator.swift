@@ -470,6 +470,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if moving { moving = false }
     closeWhenFinished = false
     pendingReveal = nil
+    stripHover = false
     panel?.dismissStrip(animated: fadeStrip)
     outsideSince = nil
     visibleUntil = nil
@@ -767,6 +768,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       changedWhileLocked = pending
     }
     screenLocked = true
+    stripHover = false
     snapshotJob?.cancel()
     snapshotJob = nil
     verifyJob?.cancel()

@@ -4,13 +4,13 @@ import Foundation
 // Isolated fixtures only. No AX permission, live status items or screen captures.
 @main struct DiscoveryTests {
   private static func image(
-    alpha: CGImageAlphaInfo, order: CGImageByteOrderInfo, visibleAt offset: Int? = nil
+    alpha: CGImageAlphaInfo, order: CGImageByteOrderInfo, visibleAt offset: Int? = nil, padding: UInt8 = 255
   ) -> CGImage {
     // Three pixels per row, padded to 16 bytes. The padding is deliberately
     // nonzero to expose a false positive when scanning all provider bytes.
     var data = Data(repeating: 0, count: 32)
-    data[15] = 255
-    data[31] = 255
+    data[15] = padding
+    data[31] = padding
     if let offset { data[16 + 8 + offset] = 255 }
     return CGImage(
       width: 3, height: 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 16,
@@ -45,6 +45,9 @@ import Foundation
     ] {
       let empty = image(alpha: alpha, order: order)
       let visible = image(alpha: alpha, order: order, visibleAt: offset)
+      let zeroPadded = image(alpha: alpha, order: order, padding: 0)
+      precondition(Snapshots.pixelHash(empty) == Snapshots.pixelHash(zeroPadded))
+      precondition(Snapshots.pixelHash(visible) != Snapshots.pixelHash(empty))
       precondition(!Snapshots.hasVisiblePixels(empty))
       precondition(Snapshots.hasVisiblePixels(visible))
     }
@@ -59,6 +62,10 @@ import Foundation
         stable: unique, movable: Item.canMove(bundle: bundle, identifier: label, unique: unique),
         unique: unique)
     }
+    let band = CGRect(x: 0, y: 0, width: 300, height: 30)
+    let notch = CGRect(x: 100, y: 0, width: 100, height: 30)
+    precondition(Snapshots.cropRect(frame, in: band, excluding: [notch]) == nil)
+    precondition(Snapshots.cropRect(frame, in: band, excluding: []) == frame)
     let app = extra("example", "a")
     let direct = Snapshots.Candidate(pid: 10, hosted: false, frame: frame)
     let proxy = Snapshots.Candidate(pid: 20, hosted: true, frame: frame)

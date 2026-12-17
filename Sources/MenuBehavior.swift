@@ -145,7 +145,7 @@ enum IconSpacing: String, CaseIterable, Identifiable {
       _ = Self.store(old)
       let err = NSAlert()
       err.messageText = "无法保存菜单栏间隙"
-      err.beginSheetModal(for: window)
+      DispatchQueue.main.async { err.beginSheetModal(for: window) }
       return false
     }
     if self == .system { prefs.removeObject(forKey: key) }
@@ -329,24 +329,6 @@ extension Coordinator {
     hint.contentView?.addSubview(label)
     hint.orderFrontRegardless()
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { hint.orderOut(nil) }
-  }
-}
-
-extension NSScreen {
-  var quartzBand: CGRect {
-    CGRect(x: frame.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - frame.maxY,
-      width: frame.width, height: menuBarHeight)
-  }
-  var notchRect: CGRect? {
-    guard let left = auxiliaryTopLeftArea, let right = auxiliaryTopRightArea,
-      right.minX > left.maxX else { return nil }
-    return CGRect(x: left.maxX, y: quartzBand.minY, width: right.minX - left.maxX,
-      height: quartzBand.height)
-  }
-  var menuBarHeight: CGFloat {
-    Interaction.menuBarHeight(
-      screen: frame, visible: visibleFrame, safeTop: safeAreaInsets.top,
-      thickness: NSStatusBar.system.thickness)
   }
 }
 

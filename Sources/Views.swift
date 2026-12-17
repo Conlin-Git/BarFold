@@ -77,8 +77,13 @@ struct StripView: View {
             GeometryReader { proxy in
               let width = strip.items.reduce(CGFloat.zero) { $0 + Geometry.cellWidth($1.frame.width, gap: gap) }
               if width > proxy.size.width {
-                LinearGradient(colors: [.black.opacity(0.3), .black, .black, .black, .black.opacity(0.3)],
-                  startPoint: .leading, endPoint: .trailing)
+                let edge = min(0.15, 12 / max(1, proxy.size.width))
+                LinearGradient(stops: [
+                  .init(color: .black.opacity(0.3), location: 0),
+                  .init(color: .black, location: edge),
+                  .init(color: .black, location: 1 - edge),
+                  .init(color: .black.opacity(0.3), location: 1)
+                ], startPoint: .leading, endPoint: .trailing)
               } else { Color.black }
             }
           }.onValueChange(of: strip.focused) { value in if value >= 0 { reader.scrollTo(value) } }
@@ -101,8 +106,8 @@ struct StripView: View {
     }.frame(height: Geometry.stripHeight)
       .onHover { inside in
         guard let model else { return }
-        model.stripHover = inside
-        if inside && model.persistent && model.state == .floating { model.refreshStripImages(strip.items) }
+        // Let the running capture loop adjust its cadence without restarting a scan.
+        model.stripHover = inside && model.state == .floating && !model.screenLocked
       }
       .background {
         if glass { Rectangle().fill(.regularMaterial) }
@@ -418,11 +423,18 @@ extension Coordinator {
     dialog.nameFieldStringValue = "layout.json"
     dialog.allowedContentTypes = [.json]
     dialog.beginSheetModal(for: window) { [weak self] result in
-      guard let self, result == .OK, let url = dialog.url, !moving, !busy else { return }
+      guard let self, result == .OK, let url = dialog.url else { return }
+      guard !moving, !busy else {
+        message = "正在更新图标，请稍后再试。"
+        return
+      }
       do {
         if importing {
           var next = try Layout.decode(Data(contentsOf: url)).persisted
-          guard let markers = actualBounds(), state == .expanded else { return }
+          guard state == .expanded, let markers = actualBounds(), markers.valid else {
+            message = "请先展开菜单栏并刷新图标，确认分隔标记可见后再导入布局。"
+            return
+          }
           next.register(items, bounds: markers, manual: true)
           layout = next
           save()

@@ -63,6 +63,7 @@ struct ScanBackoff {
   mutating func record(_ process: ProcessInfoItem, at now: ContinuousClock.Instant = .now) {
     deadlines[process.pid] = (process.bundle, now + .seconds(30))
   }
+  mutating func remove(_ process: ProcessInfoItem) { deadlines[process.pid] = nil }
   func skips(_ process: ProcessInfoItem) -> Bool {
     deadlines[process.pid]?.bundle == process.bundle
   }
@@ -71,7 +72,7 @@ struct ScanBackoff {
 // All AX handles stay on this serial executor, including when a process times out.
 actor Discovery {
   private var backoff = ScanBackoff()
-  private var knownEmpty: [pid_t: String] = [:]
+  private var knownEmpty = ScanBackoff()
   private struct Timeout: Error {}
   private struct Node {
     let item: Item
@@ -116,8 +117,12 @@ actor Discovery {
       frame(read(element, kAXPositionAttribute), read(element, kAXSizeAttribute)))
   }
   private func nodes(_ process: ProcessInfoItem) -> [Node] {
+    // A timeout, cancellation or failed lookup must never inherit a previous empty result.
+    knownEmpty.remove(process)
     do {
-      return try readNodes(process)
+      let result = try readNodes(process)
+      if result.isEmpty && !Task.isCancelled { knownEmpty.record(process) }
+      return result
     } catch is Timeout {
       backoff.record(process)
       return []
@@ -137,6 +142,7 @@ actor Discovery {
   func scan(_ processes: [ProcessInfoItem], y: CGFloat) -> [Item] {
     guard !Task.isCancelled, AXIsProcessTrusted() else { return [] }
     backoff.expire()
+    knownEmpty.expire()
     // Never skip a first encounter or a targeted scan. Hosted extras may lack a window.
     let broad = processes.count > 12
     var owners = Set<pid_t>()
@@ -151,11 +157,10 @@ actor Discovery {
     var result = [Item]()
     for p in processes where !backoff.skips(p) {
       if broad && !owners.isEmpty && !owners.contains(p.pid) && !p.bundle.hasPrefix("com.apple.")
-        && knownEmpty[p.pid] == p.bundle { continue }
+        && knownEmpty.skips(p) { continue }
       if Task.isCancelled { return [] }
       result += autoreleasepool {
         let found = nodes(p)
-        knownEmpty[p.pid] = found.isEmpty && !Task.isCancelled ? p.bundle : nil
         return found.map(\.item).filter { abs($0.frame.midY - y) < 16 }
       }
     }
@@ -271,6 +276,24 @@ actor Discovery {
   }
 }
 
+extension NSScreen {
+  var quartzBand: CGRect {
+    CGRect(x: frame.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - frame.maxY,
+      width: frame.width, height: menuBarHeight)
+  }
+  var notchRect: CGRect? {
+    guard let left = auxiliaryTopLeftArea, let right = auxiliaryTopRightArea,
+      right.minX > left.maxX else { return nil }
+    return CGRect(x: left.maxX, y: quartzBand.minY, width: right.minX - left.maxX,
+      height: quartzBand.height)
+  }
+  var menuBarHeight: CGFloat {
+    Interaction.menuBarHeight(
+      screen: frame, visible: visibleFrame, safeTop: safeAreaInsets.top,
+      thickness: NSStatusBar.system.thickness)
+  }
+}
+
 enum Snapshots {
   struct Candidate {
     let pid: pid_t
@@ -319,26 +342,39 @@ enum Snapshots {
       return false
     }
   }
+  static func pixelHash(_ image: CGImage) -> Int? {
+    let stride = image.bytesPerRow
+    let used = (image.width * image.bitsPerPixel + 7) / 8
+    guard used > 0, used <= stride, let data = image.dataProvider?.data,
+      image.height <= CFDataGetLength(data) / stride, let base = CFDataGetBytePtr(data)
+    else { return nil }
+    var hash = Hasher()
+    hash.combine(image.bitmapInfo.rawValue)
+    hash.combine(image.width)
+    hash.combine(image.height)
+    hash.combine(image.bitsPerPixel)
+    return withExtendedLifetime(data) {
+      for row in 0..<image.height {
+        hash.combine(bytes: UnsafeRawBufferPointer(start: base + row * stride, count: used))
+      }
+      return hash.finalize()
+    }
+  }
+  static func cropRect(_ frame: CGRect, in band: CGRect, excluding notches: [CGRect]) -> CGRect? {
+    guard let rect = Interaction.visibleIcon(frame, in: band),
+      !notches.contains(where: { $0.intersects(rect) }) else { return nil }
+    return rect
+  }
   static func collect(
-    _ input: [Item], scale: CGFloat, visibleBand: CGRect? = nil, discovery: Discovery? = nil,
+    _ items: [Item], scale: CGFloat, visibleBand: CGRect? = nil, discovery: Discovery? = nil,
     cachedIDs: Set<String> = []
   ) async -> [String: CGImage] {
     let screens = await MainActor.run {
-      NSScreen.screens.map { screen in
-        let frame = screen.frame
-        let top = (NSScreen.screens.first?.frame.maxY ?? 0) - frame.maxY
-        let band = CGRect(x: frame.minX, y: top, width: frame.width, height: max(32, screen.safeAreaInsets.top))
-        let notch = screen.auxiliaryTopLeftArea.flatMap { left in
-          screen.auxiliaryTopRightArea.map { right in
-            CGRect(x: left.maxX, y: top, width: right.minX - left.maxX, height: band.height)
-          }
-        }
-        return (band, notch, screen.backingScaleFactor)
-      }
+      NSScreen.screens.map { (band: $0.quartzBand, notch: $0.notchRect, scale: $0.backingScaleFactor) }
     }
-    let items = input.filter { item in !screens.contains { $0.1?.intersects(item.frame) == true } }
-    let factors = screens.map { ($0.0, $0.2) }
-    var images = await captureBatch(items, factors: factors, scale: scale, visibleBand: visibleBand, discovery: discovery)
+    let notches = screens.compactMap(\.notch)
+    let factors = screens.map { ($0.band, $0.scale) }
+    var images = await captureBatch(items, factors: factors, notches: notches, scale: scale, visibleBand: visibleBand, discovery: discovery)
     guard !Task.isCancelled else { return [:] }
     // The system may recompose menu windows during the first layout scan.
     // Only retry visible, uncached, identifiable misses, never a pinned strip's polling loop.
@@ -353,14 +389,14 @@ enum Snapshots {
     for item in missing where !Task.isCancelled {
       if await discovery.stillMatches(item) { confirmed.append(item) }
     }
-    let retry = await captureBatch(confirmed, factors: factors, scale: scale, visibleBand: visibleBand, discovery: discovery)
+    let retry = await captureBatch(confirmed, factors: factors, notches: notches, scale: scale, visibleBand: visibleBand, discovery: discovery)
     guard !Task.isCancelled, CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else { return [:] }
     images.merge(retry) { previous, _ in previous }
     return images
   }
 
   private static func captureBatch(
-    _ items: [Item], factors: [(CGRect, CGFloat)], scale: CGFloat, visibleBand: CGRect?, discovery: Discovery?
+    _ items: [Item], factors: [(CGRect, CGFloat)], notches: [CGRect], scale: CGFloat, visibleBand: CGRect?, discovery: Discovery?
   ) async -> [String: CGImage] {
     guard !Task.isCancelled, !items.isEmpty, CGPreflightScreenCaptureAccess(),
       let content = try? await SCShareableContent.excludingDesktopWindows(
@@ -377,7 +413,7 @@ enum Snapshots {
         pid: owner?.processID ?? -1, hosted: owner?.bundleIdentifier == "com.apple.controlcenter",
         frame: window.frame)
     }
-    let batch = CaptureBatch(windows)
+    let batch = CaptureBatch(windows, notches: notches)
     // At most two screenshots may be outstanding. Each task receives its own
     // filter/configuration, and the parent alone mutates the image cache.
     return await withTaskGroup(of: (String, CGImage?).self) { group in
@@ -406,7 +442,11 @@ enum Snapshots {
   // available windows isolated and overlap only the asynchronous captures.
   private actor CaptureBatch {
     let windows: [SCWindow]
-    init(_ windows: sending [SCWindow]) { self.windows = windows }
+    let notches: [CGRect]
+    init(_ windows: sending [SCWindow], notches: [CGRect]) {
+      self.windows = windows
+      self.notches = notches
+    }
 
     func capture(
       _ item: Item, index: Int?, scale: CGFloat, visibleBand: CGRect?, discovery: Discovery?
@@ -442,7 +482,7 @@ enum Snapshots {
       // Some menu extras are composited by Control Center and have no independent window.
       // Limit the fallback to a visible, identity-checked status item while expanded.
       guard !Task.isCancelled, let band = visibleBand, let discovery, item.unique,
-        let rect = Interaction.visibleIcon(item.frame, in: band),
+        let rect = Snapshots.cropRect(item.frame, in: band, excluding: notches),
         await discovery.hitTest(item), !Task.isCancelled, CGPreflightScreenCaptureAccess(),
         let image = await Self.areaImage(rect),
         !Task.isCancelled, await discovery.hitTest(item)

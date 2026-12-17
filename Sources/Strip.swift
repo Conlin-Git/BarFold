@@ -396,11 +396,7 @@ extension Coordinator {
       let scale = scales[id] ?? scale
       // Compare verified snapshots before invalidating every SwiftUI button.
       let size = NSSize(width: CGFloat(img.width) / scale, height: CGFloat(img.height) / scale)
-      var hash = Hasher()
-      hash.combine(img.bitmapInfo.rawValue)
-      if let bytes = img.dataProvider?.data, let base = CFDataGetBytePtr(bytes) {
-        hash.combine(bytes: UnsafeRawBufferPointer(start: base, count: CFDataGetLength(bytes)))
-        let value = hash.finalize()
+      if let value = Snapshots.pixelHash(img) {
         if next[id]?.size == size, hashes[id] == value { continue }
         hashes[id] = value
       } else { hashes[id] = nil }

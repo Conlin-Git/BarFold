@@ -71,6 +71,9 @@ import SwiftUI
     }
     print("PASS · 空浮条方向键、相同快照复用、应用退出和重启后拒绝旧图")
 
+    owner.stripHover = true
+    owner.cancelJobs()
+    precondition(!owner.stripHover)
     owner.menuOpen = true
     let idle = await owner.menuInteractionIdle()
     owner.menuOpen = false
