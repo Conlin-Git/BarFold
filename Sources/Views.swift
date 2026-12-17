@@ -1,12 +1,25 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor enum AppIcons {
+  private static var cache: [pid_t: (String, NSImage)] = [:]
+  static func clear(_ pid: pid_t) { cache[pid] = nil }
+  static func icon(_ item: Item) -> NSImage? {
+    if let hit = cache[item.pid], hit.0 == item.bundle { return hit.1 }
+    guard let app = NSRunningApplication(processIdentifier: item.pid), app.bundleIdentifier == item.bundle,
+      let image = app.icon else { return nil }
+    cache[item.pid] = (item.bundle, image)
+    return image
+  }
+}
 
 struct ItemIcon: View {
   let item: Item
   let image: NSImage?
   var inStrip = false
   var body: some View {
-    if let value = image ?? NSRunningApplication(processIdentifier: item.pid)?.icon {
+    if let value = image ?? AppIcons.icon(item) {
       Image(nsImage: value).resizable().scaledToFit().frame(
         width: image == nil ? 19 : (inStrip ? max(18, item.frame.width + 10) : 48),
         height: image == nil ? 19 : (inStrip ? 32 : 24))
@@ -21,6 +34,8 @@ struct StripView: View {
   weak var model: Coordinator?
   @ObservedObject var strip: StripContent
   @Environment(\.colorScheme) private var scheme
+  @State private var pressed: String?
+  @AppStorage("glassStrip") private var glass = false
   @AppStorage("gap") var gap = 4.0
   @AppStorage("keepStrip") var keep = false
   var body: some View {
@@ -47,11 +62,24 @@ struct StripView: View {
                 }.buttonStyle(StripButtonStyle()).help(item.name).accessibilityLabel(item.name).id(
                   i
                 )
-                .overlay(SecondaryClick { model?.activate(item, secondary: true) })
+                .scaleEffect(pressed == item.id ? 0.9 : 1)
+                .overlay(SecondaryClick {
+                  pressed = item.id
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { pressed = nil }
+                  model?.activate(item, secondary: true)
+                })
                 .onHover {
                   if $0 { strip.focused = i } else if strip.focused == i { strip.focused = -1 }
                 }
               }
+            }
+          }.mask {
+            GeometryReader { proxy in
+              let width = strip.items.reduce(CGFloat.zero) { $0 + Geometry.cellWidth($1.frame.width, gap: gap) }
+              if width > proxy.size.width {
+                LinearGradient(colors: [.black.opacity(0.3), .black, .black, .black, .black.opacity(0.3)],
+                  startPoint: .leading, endPoint: .trailing)
+              } else { Color.black }
             }
           }.onValueChange(of: strip.focused) { value in if value >= 0 { reader.scrollTo(value) } }
         }
@@ -71,11 +99,17 @@ struct StripView: View {
           .contentShape(Rectangle())
       }.buttonStyle(StripButtonStyle()).help("BarFold 菜单").accessibilityLabel("BarFold 菜单")
     }.frame(height: Geometry.stripHeight)
-      .background(
-        scheme == .dark
+      .onHover { inside in
+        guard let model else { return }
+        model.stripHover = inside
+        if inside && model.persistent && model.state == .floating { model.refreshStripImages(strip.items) }
+      }
+      .background {
+        if glass { Rectangle().fill(.regularMaterial) }
+        else { scheme == .dark
           ? Color(red: 0.27, green: 0.505, blue: 0.715).opacity(0.96)
-          : Color(red: 0.79, green: 0.87, blue: 0.94).opacity(0.96)
-      )
+          : Color(red: 0.79, green: 0.87, blue: 0.94).opacity(0.96) }
+      }
       .clipShape(RoundedRectangle(cornerRadius: 15))
       .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.12)))
       .onValueChange(of: gap) { _ in model?.fitStrip() }
@@ -167,10 +201,12 @@ private struct SecondaryClick: NSViewRepresentable {
     override func hitTest(_ point: NSPoint) -> NSView? {
       guard let event = NSApp.currentEvent else { return nil }
       switch event.type {
+      case .leftMouseDown where event.modifierFlags.contains(.control): return super.hitTest(point)
       case .rightMouseDown, .rightMouseUp: return super.hitTest(point)
       default: return nil
       }
     }
+    override func mouseDown(with event: NSEvent) { handler?() }
     override func rightMouseDown(with event: NSEvent) { handler?() }
   }
   func makeNSView(context: Context) -> HitView { HitView() }
@@ -183,16 +219,20 @@ struct LayoutTable: View {
   let normal: Bool
   @AppStorage("showItemNames") private var showItemNames = true
   @Environment(\.colorScheme) private var scheme
+  @State private var search = ""
   private var shortcutWidth: CGFloat { normal ? 236 : 158 }
   private let hiddenWidth: CGFloat = 64
   var body: some View {
     let current = Dictionary(uniqueKeysWithValues: model.items.map { ($0.id, $0) })
     let rules = Dictionary(uniqueKeysWithValues: model.layout.rules.map { ($0.id, $0) })
-    let rows =
+    let candidates =
       normal
       ? model.items.compactMap { rules[$0.id] }
       : model.layout.rules.filter { current[$0.id] != nil }
-    let offline = model.layout.rules.filter { current[$0.id] == nil }
+    let rows = candidates.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+    let offline = model.layout.rules.filter {
+      current[$0.id] == nil && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
+    }
     VStack(spacing: 0) {
       VStack(spacing: 5) {
         HStack(spacing: 0) {
@@ -242,8 +282,14 @@ struct LayoutTable: View {
       }.font(.system(size: 11))
         .foregroundStyle(hub.conflict.isEmpty ? Color.primary.opacity(0.7) : .orange)
         .frame(width: 600, height: 24)
-      Button("刷新图标") { model.editLayout() }
-        .buttonStyle(SettingsAction(width: 156)).disabled(model.moving || model.busy || hub.recordingID != nil)
+      HStack {
+        TextField("搜索图标", text: $search).frame(width: 150)
+        Button("导入布局…") { model.transferLayout(importing: true) }
+        Button("导出布局…") { model.transferLayout(importing: false) }
+        Button("刷新图标") { model.editLayout() }
+          .buttonStyle(SettingsAction(width: 156))
+      }
+        .disabled(model.moving || model.busy || hub.recordingID != nil)
         .padding(.top, 14)
     }
   }
@@ -361,6 +407,31 @@ extension View {
       onChange(of: value) { _, new in action(new) }
     } else {
       onChange(of: value, perform: action)
+    }
+  }
+}
+
+extension Coordinator {
+  func transferLayout(importing: Bool) {
+    guard let window else { return }
+    let dialog: NSSavePanel = importing ? NSOpenPanel() : NSSavePanel()
+    dialog.nameFieldStringValue = "layout.json"
+    dialog.allowedContentTypes = [.json]
+    dialog.beginSheetModal(for: window) { [weak self] result in
+      guard let self, result == .OK, let url = dialog.url, !moving, !busy else { return }
+      do {
+        if importing {
+          var next = try Layout.decode(Data(contentsOf: url)).persisted
+          guard let markers = actualBounds(), state == .expanded else { return }
+          next.register(items, bounds: markers, manual: true)
+          layout = next
+          save()
+          syncShortcuts()
+          message = "已导入布局，当前分组以系统菜单栏为准。"
+        } else {
+          try JSONEncoder().encode(layout.persisted).write(to: url, options: .atomic)
+        }
+      } catch { message = "布局文件处理失败：" + error.localizedDescription }
     }
   }
 }

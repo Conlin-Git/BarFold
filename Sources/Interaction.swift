@@ -23,6 +23,11 @@ struct Interaction {
     }
   }
 
+  static func refreshDelay(unchanged: Int, hovering: Bool, lowPower: Bool) -> Int {
+    let base = hovering || unchanged < 3 ? 2 : (unchanged < 6 ? 5 : 10)
+    return lowPower ? base * 2 : base
+  }
+
   static func stripOpacity(elapsed: TimeInterval) -> CGFloat {
     min(1, max(0, 1 - elapsed / stripFade))
   }
@@ -71,7 +76,7 @@ struct Interaction {
     return src - dst == (source.frame.midX < target.frame.midX ? 1 : -1)
   }
   static func delay(_ seconds: Double) -> Double {
-    seconds < 5 || !seconds.isFinite ? 15 : min(60, seconds.rounded())
+    seconds < 2 || !seconds.isFinite ? 15 : min(60, seconds.rounded())
   }
   static func hoverTime(normal: Bool, trigger: BarTrigger) -> TimeInterval? {
     normal ? 0.2 : (trigger == .hover ? 0.5 : nil)
@@ -103,11 +108,11 @@ struct Interaction {
     let result = frame.intersection(band)
     return result.height >= 8 ? result : nil
   }
-  static func fallbackBounds(width: CGFloat, height: CGFloat, offsets: [CGFloat]) -> Boundaries? {
+  static func fallbackBounds(width: CGFloat, height: CGFloat, offsets: [CGFloat], origin: CGPoint = .zero) -> Boundaries? {
     guard offsets.count == 3, offsets.allSatisfy({ $0 > 0 && $0 < width }), offsets[0] > offsets[1],
       offsets[1] > offsets[2]
     else { return nil }
-    let rects = offsets.map { CGRect(x: width - $0, y: 0, width: 16, height: height) }
+    let rects = offsets.map { CGRect(x: origin.x + width - $0, y: origin.y, width: 16, height: height) }
     let value = Boundaries(a: rects[0], b: rects[1], entry: rects[2])
     return value.valid ? value : nil
   }
@@ -115,7 +120,7 @@ struct Interaction {
 
 struct Dwell {
   private var start: TimeInterval?
-  private var latched = false
+  private(set) var latched = false
   private var anchor: CGPoint?
   mutating func reset() {
     start = nil

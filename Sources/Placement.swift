@@ -13,8 +13,11 @@ extension Coordinator {
     alert.informativeText = "将依次移动 \(ids.count) 个图标到隐藏区。请暂时不要移动鼠标。遇到无法确认的图标会立即停止，已完成的移动会保留。"
     alert.addButton(withTitle: "全部隐藏")
     alert.addButton(withTitle: "取消")
-    guard alert.runModal() == .alertFirstButtonReturn, ids == hideCandidates else { return }
-    place(item, in: .folded, remaining: Array(ids.dropFirst()))
+    guard let window else { return }
+    alert.beginSheetModal(for: window) { [weak self] response in
+      guard let self, response == .alertFirstButtonReturn, ids == hideCandidates else { return }
+      place(item, in: .folded, remaining: Array(ids.dropFirst()))
+    }
   }
 
   func reorderMenu(_ source: Item, onto target: Item) {
@@ -58,6 +61,10 @@ extension Coordinator {
       to = CGPoint(
         x: item.frame.midX < neighbor.frame.midX
           ? neighbor.frame.maxX - 1 : neighbor.frame.minX + 1, y: neighbor.frame.midY)
+    }
+    if let notch = main.notchRect, notch.intersects(item.frame) || notch.contains(to) {
+      message = "图标或目标位置被刘海遮挡，请调整图标顺序或间隙。"
+      return
     }
     guard to.x > 1, to.x < main.frame.width, abs(from.y - to.y) < 8 else {
       message = "目标超出范围，请手动分组。"

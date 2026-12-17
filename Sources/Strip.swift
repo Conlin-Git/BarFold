@@ -302,7 +302,7 @@ extension Coordinator {
     guard state == .expanded, !busy, !moving, capture, ax else { return }
     snapshotJob?.cancel()
     let ticket = serial
-    let scale = entry.button?.window?.backingScaleFactor ?? 2
+    let scale = snapshotScales([item], fallback: entry.button?.window?.backingScaleFactor ?? 2)[item.id] ?? 2
     message = ""
     snapshotJob = Task {
       // An icon behind a notch can still provide a unique independent window.
@@ -333,9 +333,18 @@ extension Coordinator {
       metrics = "已更新 \(item.name) · \(images.count) 个快照"
     }
   }
+  func snapshotScales(_ items: [Item], fallback: CGFloat) -> [String: CGFloat] {
+    let displays = NSScreen.screens.map { ($0.quartzBand, $0.backingScaleFactor) }
+    var result = [String: CGFloat]()
+    for item in items {
+      let point = CGPoint(x: item.frame.midX, y: item.frame.midY)
+      result[item.id] = displays.first { $0.0.contains(point) }?.1 ?? fallback
+    }
+    return result
+  }
   func refreshStripImages(_ targets: [Item]) {
     snapshotJob?.cancel()
-    guard ax else { return }
+    guard ax, !screenLocked else { return }
     let ticket = serial
     snapshotJob = Task { [weak self, discovery] in
       guard !Task.isCancelled else { return }
@@ -350,7 +359,12 @@ extension Coordinator {
       let ids = Set(targets.map(\.id))
       // Quick glances use the cached icons without waking ScreenCaptureKit.
       try? await Task.sleep(for: .milliseconds(280))
-      while !Task.isCancelled, self?.serial == ticket, self?.state == .floating {
+      var unchanged = 0
+      while !Task.isCancelled, self?.screenLocked == false, self?.serial == ticket, self?.state == .floating {
+        guard self?.panel?.occlusionState.contains(.visible) == true else {
+          try? await Task.sleep(for: .seconds(2))
+          continue
+        }
         let fresh = await discovery.scan(
           ProcessInfoItem.targets(targets), y: targets[0].frame.midY
         ).filter { ids.contains($0.id) }
@@ -361,30 +375,40 @@ extension Coordinator {
           self?.updatePermissions(checkLogin: false)
           return
         }
-        self?.applyStripImages(values, from: fresh, scale: scale)
-        try? await Task.sleep(for: .milliseconds(self?.persistent == true ? 1000 : 2000))
+        let changed = self?.applyStripImages(values, from: fresh, scale: scale) == true
+        let active = self?.stripHover == true || self?.persistent != true
+        unchanged = changed || active ? 0 : unchanged + 1
+        let delay = Interaction.refreshDelay(unchanged: unchanged, hovering: active,
+          lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        try? await Task.sleep(for: .seconds(delay))
       }
     }
   }
-  func applyStripImages(_ values: [String: CGImage], from fresh: [Item], scale: CGFloat) {
-    guard !values.isEmpty else { return }
+  @discardableResult
+  func applyStripImages(_ values: [String: CGImage], from fresh: [Item], scale: CGFloat) -> Bool {
+    guard !values.isEmpty, !screenLocked else { return false }
+    let scales = snapshotScales(fresh, fallback: scale)
+    var hashes = snapshotHashes
     let live = Layout.reusableIcons(previous: fresh, current: strip.items)
     var next = images
     var changed = false
     for (id, img) in values where live.contains(id) {
+      let scale = scales[id] ?? scale
       // Compare verified snapshots before invalidating every SwiftUI button.
       let size = NSSize(width: CGFloat(img.width) / scale, height: CGFloat(img.height) / scale)
-      if let old = next[id], old.size == size,
-        let previous = old.cgImage(forProposedRect: nil, context: nil, hints: nil),
-        previous.bitmapInfo == img.bitmapInfo,
-        let a = previous.dataProvider?.data, let b = img.dataProvider?.data, CFEqual(a, b)
-      {
-        continue
-      }
+      var hash = Hasher()
+      hash.combine(img.bitmapInfo.rawValue)
+      if let bytes = img.dataProvider?.data, let base = CFDataGetBytePtr(bytes) {
+        hash.combine(bytes: UnsafeRawBufferPointer(start: base, count: CFDataGetLength(bytes)))
+        let value = hash.finalize()
+        if next[id]?.size == size, hashes[id] == value { continue }
+        hashes[id] = value
+      } else { hashes[id] = nil }
       next[id] = NSImage(cgImage: img, size: size)
       changed = true
     }
-    if changed { images = next }
+    if changed { images = next; snapshotHashes = hashes }
+    return changed
   }
   func activate(_ item: Item, shortcut: Bool = false, secondary: Bool = false) {
     guard state == .floating || shortcut, !shortcut || item.unique, state != .paused,
@@ -544,11 +568,11 @@ extension Coordinator {
   // Check once at expiry and revalidate the job after the asynchronous probe.
   func menuInteractionIdle() async -> Bool {
     guard !menuOpen, NSEvent.pressedMouseButtons == 0 else { return false }
-    if let band = menuBand, await menuProbe.trackingMenu(near: band) { return false }
+    if await menuProbe.trackingMenu(near: menuBands) { return false }
     return !menuOpen && NSEvent.pressedMouseButtons == 0
   }
   func shouldMonitorActivation(_ ticket: Int) -> Bool {
-    guard serial == ticket, !Task.isCancelled, state == .interacting,
+    guard !screenLocked, serial == ticket, !Task.isCancelled, state == .interacting,
       !aggregationPending else { return false }
     guard autoRehide else {
       menuFeedback = "点击入口可收起图标"
@@ -564,11 +588,15 @@ extension Coordinator {
     state = .interacting
   }
   func schedulePointerCheck() {
+    schedulePositionCheck()
     guard let timer else { return }
     let hover = state == .closed && Interaction.hoverTime(normal: ordinary, trigger: trigger) != nil
+    installObservers(hover: hover)
+    if !hover { hoverJob?.cancel(); hoverJob = nil }
+    if hover && menuScreen(NSEvent.mouseLocation) == nil { dwell.reset() }
     let watch =
-      supported && !aggregationPending
-      && (hover || state == .normal || (state == .floating && dismissStripOnExit && !persistent))
+      !screenLocked && supported && !aggregationPending
+      && (state == .normal || (state == .floating && dismissStripOnExit && !persistent))
     timer.tolerance = 0.008
     timer.fireDate = watch ? Date(timeIntervalSinceNow: Interaction.pointerPoll) : .distantFuture
   }
@@ -600,26 +628,19 @@ extension Coordinator {
         hoverJob = nil
         return
       }
-      guard hoverJob == nil else { return }
+      guard !dwell.latched else { return }
+      hoverJob?.cancel()
       hoverJob = Task {
+        do { try await Task.sleep(for: .seconds(interval)) } catch { return }
         let blank = await blankPoint(mouse, screen: screen)
         guard !Task.isCancelled else { return }
         hoverJob = nil
-        let current = NSEvent.mouseLocation
-        let eligible =
-          blank && !menuOpen && !moving && state == .closed && menuScreen(current) == screen
-          && NSEvent.pressedMouseButtons == 0 && !NSEvent.modifierFlags.contains(.command)
-          && Interaction.hoverTime(normal: ordinary, trigger: trigger) == interval
-          && Interaction.blank(
-            CGPoint(x: current.x, y: cachedBand.midY), on: cachedBand, excluding: blocked)
-        let checked = ProcessInfo.processInfo.systemUptime
-        let idle = CGEventSource.secondsSinceLastEventType(
-          .combinedSessionState, eventType: .mouseMoved)
-        if dwell.fire(eligible, now: checked, interval: interval, point: current, idle: idle) {
-          reveal(hover: true)
-        } else if let remaining = dwell.remaining(at: checked, interval: interval) {
-          checkBeforeNextTick(remaining)
-        }
+        guard blank, !screenLocked, !menuOpen, !moving, state == .closed,
+          NSEvent.mouseLocation == mouse, menuScreen(mouse) == screen,
+          NSEvent.pressedMouseButtons == 0, !NSEvent.modifierFlags.contains(.command),
+          Interaction.hoverTime(normal: ordinary, trigger: trigger) == interval else { return }
+        dwell.suppress()
+        reveal(hover: true)
       }
       return
     }
@@ -643,11 +664,11 @@ extension Coordinator {
       checkBeforeNextTick(remaining)
       return
     }
-    if state == .normal && monitorPopup, let band = menuBand {
+    if state == .normal && monitorPopup, !menuBands.isEmpty {
       guard popupJob == nil, now - lastPopupCheck >= 0.22 else { return }
       lastPopupCheck = now
       popupJob = Task {
-        let open = await menuProbe.trackingMenu(near: band)
+        let open = await menuProbe.trackingMenu(near: menuBands)
         guard !Task.isCancelled else { return }
         popupJob = nil
         if !open && outsideSince == since && !menuOpen && !moving

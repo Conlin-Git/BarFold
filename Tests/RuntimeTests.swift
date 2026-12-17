@@ -92,6 +92,15 @@ import SwiftUI
       precondition(model.foldAfterScan)
       model.expand()
     }
+    model.state = .floating
+    let capture = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
+    model.snapshotJob = capture
+    model.lockScreen()
+    model.spaceChanged()
+    precondition(capture.isCancelled && model.snapshotJob == nil && !model.changedWhileLocked)
+    model.unlockScreen()
+    model.spaceChanged()
+    precondition(model.state == .floating && model.unlockJob == nil)
     // Nothing happened while locked: unlock keeps the bar as it is.
     model.state = .closed
     model.lockScreen()

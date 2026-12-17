@@ -123,14 +123,18 @@ enum IconSpacing: String, CaseIterable, Identifiable {
       kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
       && read() == values
   }
-  @MainActor func confirm() -> Bool {
+  @MainActor func confirm(in window: NSWindow, completion: @escaping () -> Void) {
     let dialog = NSAlert()
     dialog.messageText = "更改这台 Mac 的菜单栏图标间隙？"
     dialog.informativeText =
       "“" + rawValue + "”将影响当前用户的所有应用。注销后重新登录可使设置生效，BarFold 不会自动重启其他应用。选择默认间隙可还原首次调整前的值。"
     dialog.addButton(withTitle: "应用更改")
     dialog.addButton(withTitle: "取消")
-    guard dialog.runModal() == .alertFirstButtonReturn else { return false }
+    dialog.beginSheetModal(for: window) { response in
+      if response == .alertFirstButtonReturn && apply(in: window) { completion() }
+    }
+  }
+  @MainActor private func apply(in window: NSWindow) -> Bool {
     let prefs = UserDefaults.standard
     let key = "originalSpacing"
     let old = Self.read()
@@ -141,7 +145,7 @@ enum IconSpacing: String, CaseIterable, Identifiable {
       _ = Self.store(old)
       let err = NSAlert()
       err.messageText = "无法保存菜单栏间隙"
-      err.runModal()
+      err.beginSheetModal(for: window)
       return false
     }
     if self == .system { prefs.removeObject(forKey: key) }
@@ -163,22 +167,32 @@ extension Coordinator {
     return ordinary ? "普通模式" : "聚合模式"
   }
   var timeout: TimeInterval { Interaction.delay(defaults.double(forKey: "delay")) }
-  func installObservers() {
-    for local in [false, true] {
-      let mask: NSEvent.EventTypeMask = [
-        .leftMouseDown, .rightMouseDown, .leftMouseUp, .rightMouseUp,
-      ]
-      if local {
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-          MainActor.assumeIsolated { self?.observeClick(event) }
-          return event
-        }
-      } else {
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-          MainActor.assumeIsolated { self?.observeClick(event) }
-        }
+  func installObservers(hover: Bool) {
+    var mask: NSEvent.EventTypeMask = []
+    if !screenLocked && !aggregationPending && supported {
+      if hover { mask.insert(.mouseMoved) }
+      if state == .normal || state == .floating || pendingReveal != nil
+        || (state == .closed && !ordinary && trigger == .click) {
+        mask.formUnion([.leftMouseDown, .rightMouseDown])
       }
     }
+    guard monitorMask != mask else { return }
+    if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+    if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+    localMonitor = nil
+    globalMonitor = nil
+    monitorMask = mask
+    guard !mask.isEmpty else { return }
+    localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+      MainActor.assumeIsolated { self?.observePointer(event) }
+      return event
+    }
+    globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+      MainActor.assumeIsolated { self?.observePointer(event) }
+    }
+  }
+  private func observePointer(_ event: NSEvent) {
+    if event.type == .mouseMoved { tick() } else { observeClick(event) }
   }
   func menuScreen(_ point: NSPoint) -> NSScreen? {
     NSScreen.screens.first { screen in
@@ -296,22 +310,39 @@ extension Coordinator {
     }
     schedulePointerCheck()
     if enabled && !defaults.bool(forKey: "skipPinHint") {
-      let alert = NSAlert()
-      alert.messageText = "工具条已锁定"
-      alert.informativeText = "工具条会留在屏幕上并持续刷新图标。再次点击锁形按钮即可解除锁定。"
-      alert.showsSuppressionButton = true
-      alert.suppressionButton?.title = "下次不再提醒"
-      alert.addButton(withTitle: "确定")
-      menuOpen = true
-      if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
-      alert.runModal()
-      menuOpen = false
-      if alert.suppressionButton?.state == .on { defaults.set(true, forKey: "skipPinHint") }
+      showHint("工具条已锁定，再次点击锁形按钮即可解锁。")
+      defaults.set(true, forKey: "skipPinHint")
     }
+  }
+  func showHint(_ text: String) {
+    guard let screen = panel?.screen ?? entry?.button?.window?.screen ?? NSScreen.main else { return }
+    let label = NSTextField(labelWithString: text)
+    label.sizeToFit()
+    let frame = screen.visibleFrame
+    let hint = NSPanel(contentRect: NSRect(x: frame.maxX - label.frame.width - 40,
+      y: frame.maxY - 96, width: label.frame.width + 24, height: 40),
+      styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+    hint.level = .floating
+    hint.ignoresMouseEvents = true
+    hint.hasShadow = true
+    label.setFrameOrigin(NSPoint(x: 12, y: 11))
+    hint.contentView?.addSubview(label)
+    hint.orderFrontRegardless()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { hint.orderOut(nil) }
   }
 }
 
 extension NSScreen {
+  var quartzBand: CGRect {
+    CGRect(x: frame.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - frame.maxY,
+      width: frame.width, height: menuBarHeight)
+  }
+  var notchRect: CGRect? {
+    guard let left = auxiliaryTopLeftArea, let right = auxiliaryTopRightArea,
+      right.minX > left.maxX else { return nil }
+    return CGRect(x: left.maxX, y: quartzBand.minY, width: right.minX - left.maxX,
+      height: quartzBand.height)
+  }
   var menuBarHeight: CGFloat {
     Interaction.menuBarHeight(
       screen: frame, visible: visibleFrame, safeTop: safeAreaInsets.top,

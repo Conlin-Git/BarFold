@@ -163,7 +163,7 @@ struct Shortcut: Codable, Equatable {
       return
     }
     var next: EventHotKeyRef?
-    if let combo, enabled.contains(id) {
+    if let combo, enabled.contains(id) || save {
       sequence += 1
       let hot = EventHotKeyID(signature: 0x4246_4C44, id: sequence)
       guard
@@ -173,6 +173,10 @@ struct Shortcut: Codable, Equatable {
         conflict = "快捷键已被占用，请重新设置。"
         return
       }
+    }
+    if !enabled.contains(id), let probe = next {
+      UnregisterEventHotKey(probe)
+      next = nil
     }
     if let old = registered.removeValue(forKey: id) { UnregisterEventHotKey(old) }
     ids = ids.filter { $0.value != id }

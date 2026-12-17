@@ -40,12 +40,19 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   let strip = StripContent()
   @Published var images = [String: NSImage]() {
-    didSet { strip.images = images }
+    didSet {
+      snapshotHashes = snapshotHashes.filter { images[$0.key] === oldValue[$0.key] }
+      strip.images = images
+    }
   }
   @Published var busy = false
   private(set) var layoutReady = false
   @Published var moving = false
   private var positionTimer: Timer?
+  private var positionJob: Task<Void, Never>?
+  var monitorMask: NSEvent.EventTypeMask = []
+  var snapshotHashes: [String: Int] = [:]
+  var stripHover = false
   private var missedEntry = false
   let updates = UpdateService()
   let supported = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 13
@@ -69,7 +76,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   enum ToolbarAction { case preview, toggleAll }
   var previewButtonFrame = CGRect.zero
   enum PendingReveal { case entry, shortcut, preview }
-  private(set) var pendingReveal: PendingReveal?
+  private(set) var pendingReveal: PendingReveal? {
+    didSet { if state == .expanded { schedulePointerCheck() } }
+  }
   private var resumeAfterGrant = false
   var dismissStripOnExit = false
   var lastStripAnchor: CGPoint?
@@ -98,8 +107,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   private var displayedSymbol: String?
   var visibleUntil: Date?
   var menuBand: CGRect? {
-    guard let main = NSScreen.screens.first, NSMenu.menuBarVisible() else { return nil }
-    return CGRect(x: 0, y: 0, width: main.frame.width, height: main.menuBarHeight)
+    guard NSMenu.menuBarVisible() else { return nil }
+    return (entry?.button?.window?.screen ?? NSScreen.screens.first)?.quartzBand
+  }
+  var menuBands: [CGRect] {
+    NSMenu.menuBarVisible() ? NSScreen.screens.map(\.quartzBand) : []
   }
   private let positionNote = "菜单栏入口不可见，已展开图标。请在系统设置中检查 BarFold 的显示位置。"
 
@@ -107,7 +119,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published var selectedID: String?
   @Published var spacing = IconSpacing.current
   @Published var symbolName = "macwindow"
-  @Published var menuFeedback = ""
+  @Published var menuFeedback = "" {
+    didSet { if !menuFeedback.isEmpty { entry?.button?.toolTip = menuFeedback } }
+  }
   @Published var metrics = "正在测量菜单栏…"
   var version: String {
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
@@ -138,7 +152,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     defaults.set(timeout, forKey: "delay")
     updates.prepare = { [weak self] in self?.expand() }
-    updates.start()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.updates.start() }
     if FileManager.default.fileExists(atPath: storage.path)
       || FileManager.default.fileExists(atPath: storage.appendingPathExtension("bak").path)
     {
@@ -158,9 +172,15 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     NotificationCenter.default.addObserver(
       self, selector: #selector(screenChanged),
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    for statusWindow in [entry, a, b].compactMap({ $0?.button?.window }) {
+      NotificationCenter.default.addObserver(self, selector: #selector(entryMoved),
+        name: NSWindow.didMoveNotification, object: statusWindow)
+    }
     let wc = NSWorkspace.shared.notificationCenter
+    wc.addObserver(self, selector: #selector(spaceChanged),
+      name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
     for event in [
-      NSWorkspace.didWakeNotification, NSWorkspace.activeSpaceDidChangeNotification,
+      NSWorkspace.didWakeNotification,
       NSWorkspace.sessionDidBecomeActiveNotification,
     ] {
       wc.addObserver(self, selector: #selector(screenChanged), name: event, object: nil)
@@ -171,6 +191,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       wc.addObserver(self, selector: #selector(suspend), name: event, object: nil)
     }
     let dc = DistributedNotificationCenter.default()
+    dc.addObserver(self, selector: #selector(themeChanged),
+      name: .init("AppleInterfaceThemeChangedNotification"), object: nil)
     dc.addObserver(
       self, selector: #selector(lockScreen), name: .init("com.apple.screenIsLocked"), object: nil)
     dc.addObserver(
@@ -182,19 +204,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       wc.addObserver(self, selector: #selector(appListChanged), name: event, object: nil)
     }
     if supported {
-      installObservers()
       shortcuts.start { [weak self] id in self?.useShortcut(id) }
       syncShortcuts()
     }
     timer = Timer.scheduledTimer(withTimeInterval: Interaction.pointerPoll, repeats: true) {
       [weak self] _ in
       MainActor.assumeIsolated { self?.tick() }
-    }
-    if supported {
-      positionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-        MainActor.assumeIsolated { self?.checkEntryPosition() }
-      }
-      positionTimer?.tolerance = 0.35
     }
     schedulePointerCheck()
     let first = !defaults.bool(forKey: "welcomed")
@@ -388,14 +403,14 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   func bounds() -> Boundaries? {
     if let result = actualBounds() { return result }
-    guard supported, let screen = NSScreen.screens.first else { return nil }
+    guard supported, let screen = entry?.button?.window?.screen ?? NSScreen.screens.first else { return nil }
     let offsets = [a, b, entry].compactMap { item -> CGFloat? in
       guard let name = item?.autosaveName else { return nil }
       return CGFloat(defaults.double(forKey: "NSStatusItem Preferred Position " + name))
     }
     return Interaction.fallbackBounds(
       width: screen.frame.width,
-      height: max(NSStatusBar.system.thickness, screen.safeAreaInsets.top), offsets: offsets)
+      height: max(NSStatusBar.system.thickness, screen.safeAreaInsets.top), offsets: offsets, origin: screen.quartzBand.origin)
   }
   func normalizeRoles() {
     guard state == .expanded, let a, let b, let entry else { return }
@@ -519,6 +534,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if pendingReveal == .preview { pendingReveal = nil }
       leaveLayout()
       window?.contentView = nil
+      schedulePositionCheck()
       NSApp.setActivationPolicy(.accessory)
     }
   }
@@ -529,8 +545,10 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       page = tab
     }
     if tab == 2 { updatePermissions(checkLogin: false) }
+    schedulePositionCheck()
   }
   func refresh(thenClose: Bool = false, retries: Int = 2, background: Bool = false) {
+    guard !screenLocked else { return }
     guard ax, supported, state == .expanded, !moving else {
       if thenClose { finishCollapse() }
       return
@@ -549,7 +567,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     let processes = ProcessInfoItem.running()
     scanJob = Task {
       var found = await discovery.scan(processes, y: markers.entry.midY)
-      guard !Task.isCancelled, serial == generation else { return }
+      guard !screenLocked, !Task.isCancelled, serial == generation else { return }
       let scale = entry.button?.window?.backingScaleFactor ?? 2
       let isCapturing = capture
       // Stage row metadata and images together. Refresh the strip on collapse
@@ -568,7 +586,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
             targets, scale: scale, visibleBand: menuBand, discovery: discovery,
             cachedIDs: Set(nextImages.keys))
           guard !Task.isCancelled else { return }
+          let scales = snapshotScales(targets, fallback: scale)
           for (id, image) in fresh {
+            let scale = scales[id] ?? scale
             nextImages[id] = NSImage(
               cgImage: image,
               size: NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale))
@@ -576,7 +596,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         }
         snapshotJob = job
         await job.value
-        guard !Task.isCancelled, serial == generation else { return }
+        guard !screenLocked, !Task.isCancelled, serial == generation else { return }
         complete = !job.isCancelled
       }
       if busy { busy = false }
@@ -710,7 +730,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         if attempt == 1, let expected = expandedBounds, state == .closed || !ordinary {
           let target = state == .closed ? b : a
           let edge = state == .closed ? expected.b : expected.a
-          target?.length = max(64, edge.maxX - (NSScreen.screens.first?.frame.minX ?? 0) + 4)
+          target?.length = max(64, edge.maxX - (entry.button?.window?.screen?.frame.minX ?? 0) + 4)
         }
       }
       guard serial == ticket, !screenLocked else { return }
@@ -747,6 +767,19 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       changedWhileLocked = pending
     }
     screenLocked = true
+    snapshotJob?.cancel()
+    snapshotJob = nil
+    verifyJob?.cancel()
+    membershipJob?.cancel()
+    positionJob?.cancel()
+    if state == .interacting { changedWhileLocked = true }
+    if state == .expanded && (busy || foldAfterScan) {
+      changedWhileLocked = true
+      scanJob?.cancel()
+      rescanJob?.cancel()
+      busy = false
+    }
+    schedulePointerCheck()
     missedEntry = false
     dwell.reset()
     hoverJob?.cancel()
@@ -761,6 +794,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     trace.notice("unlock state=\(String(describing: self.state), privacy: .public) fold=\(fold) changed=\(self.changedWhileLocked)")
     foldedBeforeLock = false
     changedWhileLocked = false
+    schedulePointerCheck()
+    if !refresh {
+      if state == .floating { refreshStripImages(strip.items) }
+      if !pendingApps.isEmpty { refreshMembership() }
+    }
     guard refresh, supported, state != .paused else { return }
     // The menu bar slides back in after unlock. Measure it once it settles.
     unlockJob = Task {
@@ -769,6 +807,42 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       unlockJob = nil
       foldedBeforeSleep = foldedBeforeSleep || fold
       screenChanged()
+    }
+  }
+  @objc func spaceChanged() {
+    cachedAt = 0
+    guard !screenLocked, supported, state == .closed || state == .normal || state == .floating,
+      NSMenu.menuBarVisible(), entry != nil else { return }
+    verifyEntry()
+  }
+  @objc private func themeChanged() {
+    snapshotJob?.cancel()
+    images = [:]
+    guard !screenLocked else { return }
+    if state == .floating { refreshStripImages(strip.items) }
+    if layoutSession && !busy && !moving { rescanSoon(background: true) }
+  }
+  @objc private func entryMoved() {
+    guard !screenLocked, timer != nil else { return }
+    positionJob?.cancel()
+    positionJob = Task {
+      try? await Task.sleep(for: .milliseconds(350))
+      guard !Task.isCancelled else { return }
+      checkEntryPosition()
+      if missedEntry && !screenLocked { verifyEntry() }
+    }
+  }
+  func schedulePositionCheck() {
+    let watch = supported && !screenLocked && timer != nil &&
+      (aggregationPending || entryObstructed || (page == 2 && window?.contentView != nil))
+    if !watch {
+      positionTimer?.invalidate()
+      positionTimer = nil
+    } else if positionTimer == nil {
+      positionTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.checkEntryPosition() }
+      }
+      positionTimer?.tolerance = 0.6
     }
   }
   @objc func screenChanged(_ note: Notification? = nil) {
@@ -781,7 +855,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       foldedBeforeSleep = false
       return
     }
-    // Wake, active Space and display notifications often arrive as a burst.
+    // Wake and display notifications often arrive as a burst.
     // The first callback expands the markers temporarily to measure them.
     let closed =
       foldedBeforeSleep || resumeAfterGrant || foldAfterScan || state == .closed || state == .floating
@@ -807,6 +881,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   // Only our own status window is relevant. A hidden menu bar is not a lost entry.
   private func checkEntryPosition() {
+    guard !screenLocked else { return }
     // System Settings may grant or revoke access while our window is closed.
     // Reuse the low-frequency timer. Never poll login items on this path.
     if !moving && (!ordinary || ax || layoutSession || page == 2 && window?.isVisible == true) {
@@ -834,10 +909,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     guard obstructed != entryObstructed else { return }
     trace.notice("obstructed \(obstructed)")
     entryObstructed = obstructed
+    schedulePositionCheck()
     syncShortcuts()
     if entryObstructed {
       expand()
       message = positionNote
+      if window?.isVisible != true { showHint(positionNote) }
     } else {
       // Leave the bar expanded to avoid repeated fold/unfold cycles on a crowded display.
       if message == positionNote { message = "" }
@@ -850,7 +927,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
     else { return }
     let quitting = notification.name == NSWorkspace.didTerminateApplicationNotification
+    entryMoved()
     if quitting {
+      AppIcons.clear(app.processIdentifier)
       pendingApps.removeValue(forKey: app.processIdentifier)
       if items.contains(where: { $0.pid == app.processIdentifier }) {
         items.removeAll { $0.pid == app.processIdentifier }
@@ -859,6 +938,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         refreshVisibleStrip()
       }
     }
+    guard !screenLocked else { changedWhileLocked = true; return }
     if state == .expanded && !moving && !busy && !foldAfterScan
       && page == 1 && window?.isVisible == true
     {
@@ -888,15 +968,15 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       // are still sliding in. Only a full scan needs stable geometry.
       let scan = !close || !ordinary || forceScan
       try? await Task.sleep(for: .milliseconds(scan ? 175 : 100))
-      guard !Task.isCancelled, state == .expanded else { return }
+      guard !screenLocked, !Task.isCancelled, state == .expanded else { return }
       if scan { updatePermissions(checkLogin: false) }
-      guard !Task.isCancelled, state == .expanded else { return }
+      guard !screenLocked, !Task.isCancelled, state == .expanded else { return }
       normalizeRoles()
       var previous = actualBounds()
       for _ in 0..<6 {
         if !scan && previous != nil { break }
         try? await Task.sleep(for: .milliseconds(45))
-        guard !Task.isCancelled, state == .expanded else { return }
+        guard !screenLocked, !Task.isCancelled, state == .expanded else { return }
         if previous == nil { normalizeRoles() }
         let current = actualBounds()
         if let current, previous?.matches(current) == true { break }
@@ -955,6 +1035,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     if window?.isMiniaturized == true { window?.deminiaturize(nil) }
     window?.makeKeyAndOrderFront(nil)
+    schedulePositionCheck()
     if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
     if becameRegular {
       DispatchQueue.main.async { [weak self] in

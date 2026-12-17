@@ -427,6 +427,7 @@ private struct GeneralSettings: View {
   @ObservedObject var model: Coordinator
   @AppStorage("normal") private var normal = false
   @AppStorage("trigger") private var trigger = BarTrigger.icon.rawValue
+  @AppStorage("glassStrip") private var glass = false
   @AppStorage("delay") private var delay = 15.0
   @AppStorage("autoRehide") private var autoRehide = true
   @Environment(\.colorScheme) private var scheme
@@ -475,7 +476,7 @@ private struct GeneralSettings: View {
           }.frame(width: 390, height: 68).offset(x: 184, y: 26)
           caption("自动隐藏延迟时间", y: 131)
           HStack(spacing: 10) {
-            Slider(value: safeDelay, in: 5...60, step: 5).frame(width: 202).accessibilityLabel(
+            Slider(value: safeDelay, in: 2...60, step: 1).frame(width: 202).accessibilityLabel(
               "自动隐藏延迟时间")
             Text("\(Int(safeDelay.wrappedValue)) s").monospacedDigit()
           }.frame(height: 24).offset(x: 185, y: 119).disabled(!autoRehide)
@@ -483,6 +484,7 @@ private struct GeneralSettings: View {
             autoRehide ? "*延迟设定时间后会自动隐藏菜单栏上的图标" : "*已关闭自动收起。操作完成后点击 BarFold 入口手动收起。",
             x: 185, y: 149)
           caption("BarFold 菜单栏图标", y: 193)
+          Toggle("毛玻璃工具条", isOn: $glass).offset(x: 416, y: 184)
           iconMenu.offset(x: 185, y: 182)
           hint("透明背景的黑白图标随菜单栏变色，彩色图片保留原色。", x: 185, y: 218)
         }.disabled(normal || !model.supported).opacity(normal ? 0.71 : 1)
@@ -511,7 +513,8 @@ private struct GeneralSettings: View {
     Menu {
       ForEach(IconSpacing.allCases) { option in
         Button {
-          if option != model.spacing && option.confirm() {
+          guard option != model.spacing, let window = model.window else { return }
+          option.confirm(in: window) {
             model.spacing = option
             model.message = "请注销后重新登录，使间隙更改完全生效。"
           }

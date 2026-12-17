@@ -292,3 +292,9 @@ for cycle in 0..<10_000 {
   precondition(lifetime.update(popup: false, selected: false, now: start + 2 * delay + 1, delay: delay) == .done)
 }
 print("PASS · 一万轮原生菜单和辅助功能选中状态重开，覆盖 5–60 秒所有刻度")
+
+precondition(Interaction.delay(2) == 2)
+precondition([0, 3, 6].map { Interaction.refreshDelay(unchanged: $0, hovering: false, lowPower: false) } == [2, 5, 10])
+precondition(Interaction.refreshDelay(unchanged: 8, hovering: true, lowPower: true) == 4)
+precondition(Interaction.fallbackBounds(width: 1440, height: 24, offsets: [500, 300, 100],
+  origin: CGPoint(x: -1440, y: -40))?.entry.origin == CGPoint(x: -100, y: -40))

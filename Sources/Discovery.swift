@@ -71,6 +71,7 @@ struct ScanBackoff {
 // All AX handles stay on this serial executor, including when a process times out.
 actor Discovery {
   private var backoff = ScanBackoff()
+  private var knownEmpty: [pid_t: String] = [:]
   private struct Timeout: Error {}
   private struct Node {
     let item: Item
@@ -136,11 +137,26 @@ actor Discovery {
   func scan(_ processes: [ProcessInfoItem], y: CGFloat) -> [Item] {
     guard !Task.isCancelled, AXIsProcessTrusted() else { return [] }
     backoff.expire()
+    // Never skip a first encounter or a targeted scan. Hosted extras may lack a window.
+    let broad = processes.count > 12
+    var owners = Set<pid_t>()
+    if broad, let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] {
+      owners = Set(windows.compactMap { w -> pid_t? in
+        guard let layer = w[kCGWindowLayer as String] as? Int,
+          layer >= CGWindowLevelForKey(.mainMenuWindow), layer <= CGWindowLevelForKey(.statusWindow) + 1
+        else { return nil }
+        return w[kCGWindowOwnerPID as String] as? pid_t
+      })
+    }
     var result = [Item]()
     for p in processes where !backoff.skips(p) {
+      if broad && !owners.isEmpty && !owners.contains(p.pid) && !p.bundle.hasPrefix("com.apple.")
+        && knownEmpty[p.pid] == p.bundle { continue }
       if Task.isCancelled { return [] }
       result += autoreleasepool {
-        nodes(p).map(\.item).filter { abs($0.frame.midY - y) < 16 }
+        let found = nodes(p)
+        knownEmpty[p.pid] = found.isEmpty && !Task.isCancelled ? p.bundle : nil
+        return found.map(\.item).filter { abs($0.frame.midY - y) < 16 }
       }
     }
     let groups = Dictionary(grouping: result, by: \.id)
@@ -236,7 +252,8 @@ actor Discovery {
   }
 
   // Observe the presence of a popup, without reading menu contents or keyboard input.
-  func trackingMenu(near band: CGRect) -> Bool {
+  func trackingMenu(near bands: [CGRect]) -> Bool {
+    guard !bands.isEmpty else { return false }
     let windows =
       CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -247,8 +264,9 @@ actor Discovery {
         let info = w[kCGWindowBounds as String] as? NSDictionary,
         let box = CGRect(dictionaryRepresentation: info)
       else { return false }
-      return box.height >= 20 && box.width >= 20 && abs(box.minY - band.maxY) < 24
-        && box.midX > band.minX && box.midX < band.maxX
+      return box.height >= 20 && box.width >= 20 && bands.contains { band in
+        abs(box.minY - band.maxY) < 24 && box.midX > band.minX && box.midX < band.maxX
+      }
     }
   }
 }
@@ -302,10 +320,25 @@ enum Snapshots {
     }
   }
   static func collect(
-    _ items: [Item], scale: CGFloat, visibleBand: CGRect? = nil, discovery: Discovery? = nil,
+    _ input: [Item], scale: CGFloat, visibleBand: CGRect? = nil, discovery: Discovery? = nil,
     cachedIDs: Set<String> = []
   ) async -> [String: CGImage] {
-    var images = await captureBatch(items, scale: scale, visibleBand: visibleBand, discovery: discovery)
+    let screens = await MainActor.run {
+      NSScreen.screens.map { screen in
+        let frame = screen.frame
+        let top = (NSScreen.screens.first?.frame.maxY ?? 0) - frame.maxY
+        let band = CGRect(x: frame.minX, y: top, width: frame.width, height: max(32, screen.safeAreaInsets.top))
+        let notch = screen.auxiliaryTopLeftArea.flatMap { left in
+          screen.auxiliaryTopRightArea.map { right in
+            CGRect(x: left.maxX, y: top, width: right.minX - left.maxX, height: band.height)
+          }
+        }
+        return (band, notch, screen.backingScaleFactor)
+      }
+    }
+    let items = input.filter { item in !screens.contains { $0.1?.intersects(item.frame) == true } }
+    let factors = screens.map { ($0.0, $0.2) }
+    var images = await captureBatch(items, factors: factors, scale: scale, visibleBand: visibleBand, discovery: discovery)
     guard !Task.isCancelled else { return [:] }
     // The system may recompose menu windows during the first layout scan.
     // Only retry visible, uncached, identifiable misses, never a pinned strip's polling loop.
@@ -320,14 +353,14 @@ enum Snapshots {
     for item in missing where !Task.isCancelled {
       if await discovery.stillMatches(item) { confirmed.append(item) }
     }
-    let retry = await captureBatch(confirmed, scale: scale, visibleBand: visibleBand, discovery: discovery)
+    let retry = await captureBatch(confirmed, factors: factors, scale: scale, visibleBand: visibleBand, discovery: discovery)
     guard !Task.isCancelled, CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else { return [:] }
     images.merge(retry) { previous, _ in previous }
     return images
   }
 
   private static func captureBatch(
-    _ items: [Item], scale: CGFloat, visibleBand: CGRect?, discovery: Discovery?
+    _ items: [Item], factors: [(CGRect, CGFloat)], scale: CGFloat, visibleBand: CGRect?, discovery: Discovery?
   ) async -> [String: CGImage] {
     guard !Task.isCancelled, !items.isEmpty, CGPreflightScreenCaptureAccess(),
       let content = try? await SCShareableContent.excludingDesktopWindows(
@@ -356,6 +389,7 @@ enum Snapshots {
           return [:]
         }
         let index = match(item, in: candidates)
+        let scale = factors.first { $0.0.contains(CGPoint(x: item.frame.midX, y: item.frame.midY)) }?.1 ?? scale
         group.addTask {
           let image = await batch.capture(
             item, index: index, scale: scale,
