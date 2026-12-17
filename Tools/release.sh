@@ -20,5 +20,7 @@ out="$PWD/${out//VERSION/$version}"
 "${build_command[@]}"
 Tests/run.sh
 Tools/package.sh "$PWD/$app" "$out" "$2"
+source scripts/hosted.sh
+hosted_archive package
 Tests/updates.sh
 echo "本地校验完成，尚未发布。附件清单保存在 $out/release-assets.txt"

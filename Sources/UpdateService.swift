@@ -348,11 +348,11 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   var supportsGentleScheduledUpdateReminders: Bool { true }
   func standardUserDriverShouldHandleShowingScheduledUpdate(
     _ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool
-  ) -> Bool { false }
+  ) -> Bool { true }
   func standardUserDriverWillHandleShowingUpdate(
     _ handle: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState
   ) {
-    if !handle { available = update.displayVersionString }
+    available = update.displayVersionString
   }
   func standardUserDriverWillFinishUpdateSession() { available = nil }
   func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) { readFeed = true }

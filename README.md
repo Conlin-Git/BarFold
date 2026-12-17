@@ -66,7 +66,7 @@ BarFold 只检查自己入口的显示位置。菜单栏可见时，如果入口
 
 ## 软件更新
 
-1.2.9 起默认从 GitHub Releases 读取签名更新清单。可以手动检查或开启每日自动检查，收到提示后由你决定是否安装。更新不需要 GitHub 账号。
+1.2.9 起默认从 GitHub Releases 读取签名更新清单。默认每日自动检查，可关闭或手动检查，收到提示后由你决定是否安装。更新不需要 GitHub 账号。
 
 离线使用时，在“软件更新”切换到本地目录，选择包含本地签名清单和原始 ZIP 的文件夹。本地分发套件需要先解压外层，内部 ZIP 保持原样。默认目录为 `~/Library/Application Support/BarFold/Updates`。本地模式仅在回环地址提供清单和安装包，使用随机端口和路径。GitHub 和本地清单分别绑定不同的下载来源。
 
@@ -113,3 +113,5 @@ scripts/release.sh publish Notes.md
 - Sources/Interaction.swift、MenuBehavior.swift 和 Shortcuts.swift 处理触发条件、系统间距与原生快捷键。
 - Sources/UpdateService.swift 管理 GitHub、本地目录和 Sparkle 更新。
 - [技术方案](技术方案.md) 说明当前实现，[交互原型](原型.html) 保留早期演示。
+
+音羽 2.1.0 起由宿主统一更新私有副本。发布时需在同级目录准备 Misaka 仓库及匹配的适配补丁，或用 OTOHA_PROJECT 指定仓库路径。Otoha- 开头的签名附件仅供音羽使用。

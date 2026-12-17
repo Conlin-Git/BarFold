@@ -143,7 +143,7 @@ struct UpdateView: View {
       if let date = service.last { Text("上次检查 " + date.formatted()).font(.caption) }
       Divider()
       Toggle("每天自动检查更新", isOn: Binding(get: { service.automatic }, set: service.setAutomatic))
-      Text("发现新版时只在菜单中提醒。安装前会向你确认。").font(.callout).foregroundStyle(.secondary)
+      Text("发现新版时显示更新说明，可选择安装、稍后提醒或跳过。").font(.callout).foregroundStyle(.secondary)
     }
     Card {
       Picker("更新来源", selection: Binding(get: { service.source }, set: service.setSource)) {

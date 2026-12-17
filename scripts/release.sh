@@ -111,6 +111,9 @@ PY
 cmp "$work/assets" "$out/release-assets.txt" || fail '附件列表与签名清单不匹配。'
 assets=()
 while IFS= read -r asset; do assets+=("$asset"); done < "$work/assets"
+source scripts/hosted.sh
+hosted_archive verify
+assets+=("$out/Otoha-$name-$version.zip" "$out/Otoha-$name-$version.zip.sig")
 
 ditto -x -k "$out/$archive" "$work/extracted"
 target="$work/extracted/$name.app"
