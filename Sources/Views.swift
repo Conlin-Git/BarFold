@@ -376,6 +376,10 @@ struct LayoutTable: View {
         }
         .contextMenu {
           if let item {
+            if rule.displacedTo != nil {
+              Button("恢复常驻位置") { model.place(item, in: .pinned) }
+                .disabled(model.moving || model.busy || model.state != .expanded)
+            }
             Button("更新此图标") { model.refreshImage(item) }
               .disabled(!model.capture || model.moving || model.busy || model.state != .expanded)
           }
@@ -435,7 +439,7 @@ extension Coordinator {
             message = "请先展开菜单栏并刷新图标，确认分隔标记可见后再导入布局。"
             return
           }
-          next.register(items, bounds: markers, manual: true)
+          next.register(items, bounds: markers)
           layout = next
           save()
           syncShortcuts()

@@ -45,6 +45,7 @@ import SwiftUI
     precondition(layout.strip([relaunched, hidden, pinned]).isEmpty)
     precondition(layout.activationZone(for: relaunched, shortcut: false) == nil)
     print("PASS · 应用重启后按实际位置更新分区，保留排序，拒绝过期浮条点击")
+    testRelaunch(markers)
 
     let context = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8,
       bytesPerRow: 128, space: CGColorSpaceCreateDeviceRGB(),
@@ -90,6 +91,7 @@ import SwiftUI
       characters: "j", charactersIgnoringModifiers: "j", isARepeat: false, keyCode: 38)!
     let combo = Shortcut(event)!
     precondition(combo.label == "⌥⌘J" && combo.canRegister)
+    precondition(Shortcut.keyLabel("ß", code: 0) == "ß")
     // The current keyboard layout translates each key, as in a real recording.
     func recorded(_ code: Int, _ flags: CGEventFlags) -> Shortcut? {
       let cg = CGEvent(
@@ -162,6 +164,66 @@ import SwiftUI
     print("PASS · \(count) 轮隐藏浮条创建和复用，协调器、面板、内容、快照均释放")
   }
 
+  private static func testRelaunch(_ markers: Boundaries) {
+    let bundle = "org.example.chat"
+    func icon(_ x: CGFloat, _ pid: Int32) -> Item {
+      ProcessInfoItem(pid: pid, bundle: bundle, name: "Chat").identify([
+        ("", CGRect(x: x, y: 0, width: 24, height: 24))
+      ])[0].item
+    }
+    let old = icon(623, 10), relaunch = icon(-310, 11), restored = icon(623, 11)
+    var layout = Layout()
+    func accept(_ item: Item) {
+      let registered = layout.registerCollapsed([item], before: markers, after: markers)
+      precondition(registered == [item])
+    }
+    accept(old) // AX may overlap the padded window of Entry by one point.
+    let saved = layout
+    precondition(layout.pinIDs(for: bundle) == [old.id] && layout.pinIDs(for: bundle + ".meeting").isEmpty)
+    var transient = saved
+    _ = transient.registerCollapsed([relaunch], before: markers, after: markers, knownPins: [])
+    precondition(transient.pinIDs(for: bundle).isEmpty && transient.strip([relaunch]).isEmpty)
+    let secondary = Boundaries(a: markers.a.offsetBy(dx: -1728, dy: 0),
+      b: markers.b.offsetBy(dx: -1728, dy: 0), entry: markers.entry.offsetBy(dx: -1728, dy: 0),
+      screenMinX: -1728)
+    let secondaryPin = icon(623 - 1728, 10)
+    let other = layout.registerCollapsed([secondaryPin], before: secondary, after: secondary)
+    precondition(other == [secondaryPin] && layout == saved)
+    accept(relaunch)
+    precondition(layout.persisted == saved && layout.strip([relaunch]) == [relaunch])
+    precondition(layout.activationZone(for: relaunch, shortcut: false) == .hidden)
+    let data = try! JSONEncoder().encode(layout)
+    let reloaded = try! Layout.decode(data)
+    precondition(reloaded == saved && reloaded.rules.first?.displacedTo == nil)
+    let expanded = Boundaries(a: CGRect(x: 200, y: 0, width: 24, height: 24),
+      b: CGRect(x: 470, y: 0, width: 24, height: 24), entry: markers.entry)
+    let left = icon(100, 11)
+    layout.register([left], bounds: expanded, previous: [relaunch])
+    precondition(layout.persisted == saved && layout.strip([left]) == [left])
+    layout.register([restored], bounds: expanded, previous: [left])
+    precondition(layout == saved && layout.strip([restored]).isEmpty)
+    // A deliberate move within a process takes precedence over the old pin.
+    layout.register([left], bounds: expanded, previous: [restored])
+    precondition(layout.pinIDs(for: bundle).isEmpty && layout.strip([left]).isEmpty)
+    layout.register([restored], bounds: expanded, previous: [left])
+    let mid = icon(350, 12)
+    layout.register([mid], bounds: expanded, previous: [restored])
+    precondition(layout.persisted == saved && layout.rules.first?.displacedTo == .folded)
+    layout.register([mid], bounds: expanded, previous: [mid], moved: mid.id)
+    precondition(layout.pinIDs(for: bundle).isEmpty && layout.strip([mid]) == [mid])
+    let unknown = ProcessInfoItem(pid: 13, bundle: bundle, name: "Chat")
+      .identify([("", left.frame), ("", nil)])[0].item
+    precondition(!unknown.canRestorePin)
+    let wifi = ProcessInfoItem(pid: 14, bundle: "com.apple.controlcenter", name: "Wi-Fi")
+      .identify([("com.apple.menuextra.wifi", left.frame)])[0].item
+    precondition(wifi.movable && !wifi.canRestorePin)
+    let hidden = icon(-300, 15)
+    var first = Layout()
+    _ = first.registerCollapsed([hidden], before: markers, after: markers)
+    precondition(first.strip([hidden]).isEmpty && first.pinIDs(for: bundle).isEmpty)
+    print("PASS · 常驻重启落入隐藏或收纳区时保留常驻，浮条可用，恢复后去重，手动变更优先")
+  }
+
   private static func testRecorderWindow(_ hub: ShortcutHub) {
     func recordButton(_ view: NSView) -> NSButton? {
       if let button = view as? NSButton, button.title == "录制快捷键" { return button }
@@ -219,7 +281,8 @@ import SwiftUI
     let frame = CGRect(x: 100, y: 0, width: 24, height: 22)
     owner.expandedBounds = Boundaries(
       a: frame, b: frame.offsetBy(dx: 32, dy: 0), entry: frame.offsetBy(dx: 64, dy: 0))
-    owner.pendingApps[100] = ProcessInfoItem(pid: 100, bundle: "org.example", name: "Test")
+    owner.pendingApps[100] = Coordinator.PendingApp(
+      process: ProcessInfoItem(pid: 100, bundle: "org.example", name: "Test"), pins: [])
     owner.refreshMembership()
     precondition(owner.membershipJob == nil && owner.pendingApps.count == 1)
     owner.state = .paused

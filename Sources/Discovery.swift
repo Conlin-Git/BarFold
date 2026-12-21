@@ -139,12 +139,12 @@ actor Discovery {
     let rows = try children.map(attributes)
     return process.identify(rows).map { Node(item: $0.item, element: children[$0.index]) }
   }
-  func scan(_ processes: [ProcessInfoItem], y: CGFloat) -> [Item] {
+  func scan(_ processes: [ProcessInfoItem], y: CGFloat, launching: Bool = false) -> [Item] {
     guard !Task.isCancelled, AXIsProcessTrusted() else { return [] }
     backoff.expire()
     knownEmpty.expire()
     // Never skip a first encounter or a targeted scan. Hosted extras may lack a window.
-    let broad = processes.count > 12
+    let broad = !launching && processes.count > 12
     var owners = Set<pid_t>()
     if broad, let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] {
       owners = Set(windows.compactMap { w -> pid_t? in
@@ -155,12 +155,15 @@ actor Discovery {
       })
     }
     var result = [Item]()
-    for p in processes where !backoff.skips(p) {
+    // Startup can briefly block AX. The bounded launch checks must be able
+    // to recover before the normal 30-second timeout expires.
+    for p in processes where launching || !backoff.skips(p) {
       if broad && !owners.isEmpty && !owners.contains(p.pid) && !p.bundle.hasPrefix("com.apple.")
         && knownEmpty.skips(p) { continue }
       if Task.isCancelled { return [] }
       result += autoreleasepool {
         let found = nodes(p)
+        if !found.isEmpty { backoff.remove(p) }
         return found.map(\.item).filter { abs($0.frame.midY - y) < 16 }
       }
     }

@@ -46,11 +46,10 @@ struct Shortcut: Codable, Equatable {
       key = special
     } else {
       // charactersIgnoringModifiers keeps the effect of Shift. Label ⇧⌘1 as 1, not !.
-      guard
-        let char = (event.characters(byApplyingModifiers: []) ?? event.charactersIgnoringModifiers)?
-          .uppercased(), char.count == 1
+      guard let char = event.characters(byApplyingModifiers: []) ?? event.charactersIgnoringModifiers,
+        char.count == 1
       else { return nil }
-      key = char.unicodeScalars.allSatisfy(Self.printable) ? char : "键码 \(event.keyCode)"
+      key = Self.keyLabel(char, code: event.keyCode)
     }
     var bits: UInt32 = 0
     var name = ""
@@ -61,6 +60,11 @@ struct Shortcut: Codable, Equatable {
     code = UInt32(event.keyCode)
     modifiers = bits
     label = name + key
+  }
+  static func keyLabel(_ char: String, code: UInt16) -> String {
+    guard char.unicodeScalars.allSatisfy(printable) else { return "键码 \(code)" }
+    let upper = char.uppercased()
+    return upper.count == 1 ? upper : char
   }
   // Earlier versions saved the private-use or control character of a special key.
   var repaired: Shortcut {
@@ -80,6 +84,7 @@ struct Shortcut: Codable, Equatable {
   private var callback: ((String) -> Void)?
   private var record: ((Shortcut) -> Void)?
   private var enabled = Set<String>()
+  private let occupiedMessage = "快捷键已被占用，请重新设置。"
   @Published private(set) var keys = [String: Shortcut]()
   @Published private(set) var recordingID: String?
   @Published var conflict = ""
@@ -133,7 +138,9 @@ struct Shortcut: Codable, Equatable {
   }
   // Do not consume shortcuts for an inactive mode, a missing app or a paused manager.
   func enable(_ targets: Set<String>) {
-    guard enabled != targets else { return }
+    // A conflicting owner may have quit without changing our target IDs.
+    guard enabled != targets || targets.contains(where: { keys[$0] != nil && registered[$0] == nil })
+    else { return }
     enabled = targets
     for id in Set(registered.keys).subtracting(targets) {
       if let old = registered.removeValue(forKey: id) { UnregisterEventHotKey(old) }
@@ -141,6 +148,10 @@ struct Shortcut: Codable, Equatable {
     }
     for id in targets where registered[id] == nil {
       if let combo = keys[id] { bind(id, combo, save: false) }
+    }
+    if conflict == occupiedMessage,
+      targets.allSatisfy({ keys[$0] == nil || registered[$0] != nil }) {
+      conflict = ""
     }
   }
   func bind(_ id: String, _ combo: Shortcut?, save: Bool = true) {
@@ -170,7 +181,7 @@ struct Shortcut: Codable, Equatable {
         RegisterEventHotKey(combo.code, combo.modifiers, hot, GetApplicationEventTarget(), 0, &next)
           == noErr
       else {
-        conflict = "快捷键已被占用，请重新设置。"
+        conflict = occupiedMessage
         return
       }
     }

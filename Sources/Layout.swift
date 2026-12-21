@@ -69,6 +69,7 @@ struct Boundaries: Sendable {
   let a: CGRect
   let b: CGRect
   let entry: CGRect
+  var screenMinX: CGFloat = 0
   var valid: Bool {
     a.width > 0 && b.width > 0 && entry.width > 0
       && a.midX < b.midX && b.midX < entry.midX
@@ -79,7 +80,7 @@ struct Boundaries: Sendable {
     x < a.minX ? .hidden : (x < b.minX ? .folded : .pinned)
   }
   func matches(_ other: Self) -> Bool {
-    valid && other.valid && Geometry.reliableMatch(a, other.a)
+    valid && other.valid && screenMinX == other.screenMinX && Geometry.reliableMatch(a, other.a)
       && Geometry.reliableMatch(b, other.b) && Geometry.reliableMatch(entry, other.entry)
   }
 }
@@ -88,11 +89,39 @@ struct Rule: Identifiable, Codable, Equatable, Sendable {
   var id: String
   var name: String
   var zone: Zone
+
+  // A newly created extra can be to the left of A even though the user
+  // pinned it. Only the preference crosses process and file boundaries.
+  var displacedTo: Zone?
+  enum CodingKeys: String, CodingKey { case id, name, zone }
+  var physicalZone: Zone { displacedTo ?? zone }
+  var inStrip: Bool { zone == .folded || displacedTo != nil }
+
+  mutating func observe(_ item: Item, in physical: Zone, preservePin: Bool) {
+    name = item.name
+    if preservePin && zone == .pinned && physical != .pinned && item.canRestorePin {
+      displacedTo = physical
+    } else {
+      zone = physical
+      displacedTo = nil
+    }
+  }
+}
+
+extension Item {
+  var canRestorePin: Bool {
+    stable && unique && movable && !bundle.hasPrefix("com.apple.") && !bundle.isEmpty
+      && id.hasPrefix(bundle + "#") && !id.hasPrefix("session:")
+  }
 }
 
 struct Layout: Codable, Equatable, Sendable {
   var schema = 1
   var rules: [Rule] = []
+  func pinIDs(for bundle: String) -> Set<String> {
+    guard !bundle.hasPrefix("com.apple.") else { return [] }
+    return Set(rules.filter { $0.zone == .pinned && $0.id.hasPrefix(bundle + "#") }.map(\.id))
+  }
   // A stable name can be reused by a relaunched process. Never carry a cached
   // image across a PID change or infer the identity of an indexed session item.
   static func reusableIcons(previous: [Item], current: [Item]) -> Set<String> {
@@ -104,15 +133,21 @@ struct Layout: Codable, Equatable, Sendable {
       return item.id
     })
   }
-  mutating func register(_ items: [Item], bounds: Boundaries, manual: Bool) {
+  mutating func register(
+    _ items: [Item], bounds: Boundaries, previous: [Item]? = nil, moved: String? = nil
+  ) {
     let live = Set(items.map(\.id))
+    let sameOwner = Self.reusableIcons(previous: previous ?? [], current: items)
     rules.removeAll { $0.id.hasPrefix("session:") && !live.contains($0.id) }
     var indices = Dictionary(uniqueKeysWithValues: rules.indices.map { (rules[$0].id, $0) })
     for item in items.sorted(by: { $0.frame.minX < $1.frame.minX }) {
       let physical = bounds.zone(item.frame.midX)
       if let i = indices[item.id] {
-        rules[i].name = item.name
-        if manual { rules[i].zone = physical }
+        // A change within the same live instance is a manual move. A new
+        // instance or a second observation of the same drift is not.
+        let preserve = previous != nil && moved != item.id
+          && (!sameOwner.contains(item.id) || rules[i].displacedTo == physical)
+        rules[i].observe(item, in: physical, preservePin: preserve)
       } else {
         indices[item.id] = rules.count
         rules.append(Rule(id: item.id, name: item.name, zone: physical))
@@ -138,11 +173,16 @@ struct Layout: Codable, Equatable, Sendable {
     return rules.compactMap { $0.zone == zone ? live[$0.id] : nil }
   }
   func strip(_ items: [Item]) -> [Item] {
-    ordered(items, in: .folded).filter { !$0.isSystemIndicator }
+    let live = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    return rules.compactMap { rule in
+      guard rule.inStrip, let item = live[rule.id], !item.isSystemIndicator else { return nil }
+      return item
+    }
   }
   var persisted: Self {
     var saved = self
     saved.rules.removeAll { $0.id.hasPrefix("session:") }
+    for index in saved.rules.indices { saved.rules[index].displacedTo = nil }
     return saved
   }
   func save(_ url: URL) throws {

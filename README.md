@@ -24,6 +24,12 @@
 5. 屏幕录制权限可选。优先采集匹配的图标窗口。没有独立窗口时，在展开状态核对图标身份，仅截取主屏菜单栏内对应区域，结果只保存在内存中，不录音。收起期间无法实时取图时沿用最近一次快照，角标可能滞后。无法取图时显示应用图标。无法确认第三方菜单是否关闭时，点入口手动收起。
 6. 菜单栏图标过多、无法唯一匹配、系统项不可移动或不提供辅助功能动作时，使用手动展开。状态异常时点“暂停管理”。重新打开设置可重置顺序。
 
+## 常驻图标恢复
+
+BarFold 运行期间，已设为常驻的第三方应用重新启动后，如果图标落到分隔线左边，BarFold 会保留常驻设置。辅助功能已授权、主屏菜单栏可用且键鼠空闲时，它会短暂展开，核对应用和图标身份，尝试一次 ⌘ 拖动。检测到操作就取消。系统项和无法唯一识别的图标不自动移动。
+
+等待恢复或移动未成功时，聚合浮条保留该图标的入口。点它会临时展开原图标所在分区。也可在菜单栏布局中右键选择“恢复常驻位置”。手动移入其他分组并刷新后，以新分组为准。
+
 ## 点击与快捷键
 
 - 右键点入口和点浮条齿轮打开同一菜单。“菜单栏管理”里可以打开布局、刷新图标、展开全部或暂停管理。普通模式左键默认展开或收起，也可选择左键打开菜单。聚合模式可自定义图标或选择透明入口。系统间距影响整个账户，需要确认并重新登录。
@@ -108,8 +114,8 @@ scripts/release.sh publish Notes.md
 
 - Sources/Coordinator.swift 管理应用生命周期、分隔项、权限和状态切换。
 - Sources/Discovery.swift 与 Placement.swift 负责识别、按需取图和用户发起的分组。
-- Sources/Layout.swift 保存版本化的布局与备份。系统实际位置决定分区。
-- Sources/Strip.swift 与 Views.swift 提供工具条和布局表，Preferences.swift 和 LearningPage.swift 提供六页设置和本地教程。
+- Sources/Layout.swift 保存版本化的布局与备份，区分已保存的常驻设置和本次启动的实际位置。
+- Sources/Strip.swift 与 Views.swift 提供工具条和布局表，Preferences.swift 和 LearningPage.swift 提供设置和本地教程。
 - Sources/Interaction.swift、MenuBehavior.swift 和 Shortcuts.swift 处理触发条件、系统间距与原生快捷键。
 - Sources/UpdateService.swift 管理 GitHub、本地目录和 Sparkle 更新。
 - [技术方案](技术方案.md) 说明当前实现，[交互原型](原型.html) 保留早期演示。

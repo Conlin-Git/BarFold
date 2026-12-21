@@ -288,8 +288,7 @@ extension Coordinator {
     hoverJob = nil
     guard state != .paused else { return }
     if ordinary && (state == .floating || state == .closed) {
-      membershipJob?.cancel()
-      pendingApps.removeAll()
+      stopMembership(clear: true)
       if state == .floating { collapse(force: true) }
       schedulePointerCheck()
       return

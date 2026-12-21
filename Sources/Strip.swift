@@ -6,20 +6,22 @@ private extension Boundaries {
   // A and the folded icons are offscreen. B spans the left edge.
   var collapsed: Bool {
     valid && !a.isEmpty && !b.isEmpty && !entry.isEmpty
-      && a.maxX <= 0 && b.minX < 0 && b.maxX > 0
+      && a.maxX <= screenMinX && b.minX < screenMinX && b.maxX > screenMinX
   }
 }
 
 extension Layout {
   func activationZone(for item: Item, shortcut: Bool) -> Zone? {
-    guard !item.isSystemIndicator, let zone = rules.first(where: { $0.id == item.id })?.zone,
-      shortcut || zone == .folded else { return nil }
-    return zone
+    guard !item.isSystemIndicator, let rule = rules.first(where: { $0.id == item.id }),
+      shortcut || rule.inStrip else { return nil }
+    return rule.physicalZone
   }
 
-  // The app may have been moved or relaunched since a rule was last saved.
-  // Keep the user's strip order, but use the current physical section.
-  mutating func registerCollapsed(_ additions: [Item], before: Boundaries, after: Boundaries)
+  // The first launch sample may be a transient placement. Never turn a
+  // saved pin into a hidden rule just because the app restarted.
+  mutating func registerCollapsed(
+    _ additions: [Item], before: Boundaries, after: Boundaries, knownPins: Set<String>? = nil
+  )
     -> [Item]
   {
     // A transitional marker or an icon overlapping a marker cannot prove a zone.
@@ -27,15 +29,16 @@ extension Layout {
     let confirmed = additions.filter { item in
       let frame = item.frame
       guard item.unique, !frame.isEmpty, abs(frame.midY - after.entry.midY) < 16,
-        !frame.intersects(after.entry) else { return false }
+        frame.maxX <= after.entry.minX + 1 || frame.minX >= after.entry.maxX - 1
+      else { return false }
       return frame.maxX <= after.a.minX + 1 || frame.minX >= after.b.maxX - 1
         || (frame.minX >= after.a.maxX - 1 && frame.maxX <= after.b.minX + 1)
     }
     for item in confirmed {
-      let zone = Interaction.collapsedZone(item.frame, left: after.a)
+      let zone = Interaction.collapsedZone(item.frame, left: after.a, screenMinX: after.screenMinX)
       let rule = Rule(id: item.id, name: item.name, zone: zone)
       if let i = rules.firstIndex(where: { $0.id == item.id }) {
-        rules[i] = rule
+        rules[i].observe(item, in: zone, preservePin: knownPins?.contains(item.id) ?? true)
       } else {
         rules.append(rule)
       }
@@ -233,61 +236,88 @@ extension Coordinator {
 
   // Read the actual collapsed windows in the same coordinates as AX. Saved
   // offsets describe an expanded bar and cannot verify current membership.
-  private func collapsedMarkers() -> Boundaries? {
+  func collapsedMarkers() -> Boundaries? {
     guard NSMenu.menuBarVisible(), let primary = NSScreen.screens.first,
       let left = a?.button?.window?.frame, let right = b?.button?.window?.frame,
-      let trigger = entry?.button?.window?.frame, primary.frame.intersects(trigger)
+      let trigger = entry?.button?.window?.frame,
+      let display = NSScreen.screens.first(where: {
+        $0.frame.contains(CGPoint(x: trigger.midX, y: trigger.midY))
+      })
     else { return nil }
     func frame(_ rect: CGRect) -> CGRect {
       CGRect(x: rect.minX, y: primary.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
     }
-    let markers = Boundaries(a: frame(left), b: frame(right), entry: frame(trigger))
+    let markers = Boundaries(a: frame(left), b: frame(right), entry: frame(trigger),
+      screenMinX: display.frame.minX)
     return markers.collapsed ? markers : nil
   }
 
-  // A newly launched app can publish its menu extra well after the process starts.
-  // Read its offscreen AX position without temporarily unfolding the entire bar.
-  func refreshMembership() {
-    guard ax, !ordinary, expandedBounds != nil else { return }
+  func stopMembership(clear: Bool = false) {
     membershipJob?.cancel()
-    // During an interaction the markers are temporary. Resume from the
-    // coordinator's transition to .closed, including after manual dismissal.
-    guard state == .closed || state == .floating else { return }
+    membershipJob = nil
+    pinJob?.cancel()
+    pinJob = nil
+    if clear {
+      pendingApps.removeAll()
+      pendingPins.removeAll()
+    }
+  }
+
+  // A process can publish its extra seconds after launch. Retry only the
+  // unresolved processes, and recheck the first result after AppKit settles.
+  func refreshMembership() {
+    guard ax, !screenLocked, expandedBounds != nil, !pendingApps.isEmpty,
+      state == .closed || state == .floating else { return }
+    membershipJob?.cancel()
     membershipJob = Task { [weak self] in
-      var stable = false
-      for wait in [700, 1800] {
+      var sampled = Set<pid_t>()
+      for wait in [700, 1800, 3500, 6000, 10000] {
         try? await Task.sleep(for: .milliseconds(wait))
-        guard let self, !Task.isCancelled, !ordinary, !pendingApps.isEmpty,
+        guard let self, !Task.isCancelled, !screenLocked, ax, !pendingApps.isEmpty,
           state == .closed || state == .floating else { return }
-        stable = false
         guard let before = collapsedMarkers() else { continue }
-        let fresh = await discovery.scan(Array(pendingApps.values), y: before.entry.midY)
-        guard !Task.isCancelled, !ordinary, !aggregationPending,
-          state == .closed || state == .floating else { return }
+        let fresh = await discovery.scan(
+          pendingApps.values.map(\.process), y: before.entry.midY, launching: true)
+        guard !Task.isCancelled, !screenLocked, ax, state == .closed || state == .floating else { return }
         guard AXIsProcessTrusted() else {
           updatePermissions(checkLogin: false)
           return
         }
         guard let after = collapsedMarkers(), before.matches(after) else { continue }
-        stable = true
         let live = Set(ProcessInfoItem.targets(fresh).map(\.pid))
-        var known = Set(items.map(\.id))
-        let additions = fresh.filter {
-          live.contains($0.pid) && pendingApps[$0.pid]?.bundle == $0.bundle
-            && known.insert($0.id).inserted
+        let candidates = fresh.filter { item in
+          live.contains(item.pid) && pendingApps[item.pid]?.process.bundle == item.bundle
+            && !items.contains { $0.id == item.id && $0.pid != item.pid }
         }
-        guard !additions.isEmpty else { continue }
         var next = layout
-        let confirmed = next.registerCollapsed(additions, before: before, after: after)
+        let knownPins = Set(candidates.compactMap { item in
+          pendingApps[item.pid]?.pins.contains(item.id) == true ? item.id : nil
+        })
+        let confirmed = next.registerCollapsed(
+          candidates, before: before, after: after, knownPins: knownPins)
         guard !confirmed.isEmpty else { continue }
-        items += confirmed
+        let ids = Set(confirmed.map(\.id))
+        let updated = items.filter { !ids.contains($0.id) } + confirmed
+        if items != updated { items = updated }
         if layout != next {
           layout = next
           save()
         }
+        for item in confirmed {
+          if knownPins.contains(item.id),
+            layout.rules.contains(where: { $0.id == item.id && $0.displacedTo != nil }) {
+            pendingPins[item.id] = item
+          } else {
+            pendingPins[item.id] = nil
+          }
+        }
+        for pid in Set(confirmed.map(\.pid)) where !sampled.insert(pid).inserted {
+          pendingApps[pid] = nil
+        }
         refreshVisibleStrip()
+        schedulePinRestore()
       }
-      if stable && !Task.isCancelled { self?.pendingApps.removeAll() }
+      if !Task.isCancelled { self?.pendingApps.removeAll() }
     }
   }
   func refreshVisibleStrip() {

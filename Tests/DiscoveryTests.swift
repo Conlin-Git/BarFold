@@ -105,7 +105,7 @@ import Foundation
       a: frame.offsetBy(dx: -40, dy: 0), b: frame.offsetBy(dx: 40, dy: 0),
       entry: frame.offsetBy(dx: 80, dy: 0))
     var layout = Layout()
-    layout.register(modules, bounds: markers, manual: true)
+    layout.register(modules, bounds: markers)
     layout.resetOrder(modules + modules)
     precondition(layout.strip(modules).map(\.id) == modules.map(\.id))
     precondition(layout.persisted.rules.count == 2)

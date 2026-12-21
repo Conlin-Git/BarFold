@@ -30,14 +30,14 @@ func item(_ id: String, _ x: CGFloat) -> Item {
 }
 let group = [item("a", 101), item("b", 218), item("c", 265), item("session:4321:2", 417)]
 var data = Layout()
-data.register(group, bounds: bounds, manual: true)
+data.register(group, bounds: bounds)
 precondition(data.ordered(group, in: .folded).map(\.id) == ["b", "c"])
 data.move("c", onto: "b")
 precondition(data.ordered(group, in: .folded).map(\.id) == ["c", "b"])
-data.register([item("c", 445)], bounds: bounds, manual: true)
+data.register([item("c", 445)], bounds: bounds)
 precondition(data.rules.first { $0.id == "c" }?.zone == .pinned)
 precondition(data.rules.count == 3)
-data.register(group, bounds: bounds, manual: true)
+data.register(group, bounds: bounds)
 let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 defer { try? FileManager.default.removeItem(at: tmp) }
 let file = tmp.appendingPathComponent("layout.json")
@@ -142,7 +142,7 @@ print("PASS · 稳定名称、固定系统项与不明确身份保护")
 
 var edits = saved
 edits.rules[0].name = "过期名称"
-edits.register(group, bounds: bounds, manual: true)
+edits.register(group, bounds: bounds)
 precondition(edits.rules[0].name == "a")
 edits.move("c", onto: "b")
 precondition(edits.ordered(group, in: .folded).map(\.id) == ["b", "c"])
@@ -182,7 +182,7 @@ let indicator = Item(
   id: cc + "#com.apple.menuextra.audiovideo", name: "音视频控制",
   pid: 1, bundle: cc, frame: group[1].frame, stable: true, movable: false, unique: true)
 var display = Layout()
-display.register(group + [indicator], bounds: bounds, manual: true)
+display.register(group + [indicator], bounds: bounds)
 precondition(display.strip(group + [indicator]).map(\.id) == ["b", "c"])
 print("PASS · 实机浮条贴边、36 点高度、原生图标宽度")
 

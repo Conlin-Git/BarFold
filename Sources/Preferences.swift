@@ -364,7 +364,7 @@ private struct PermissionCards: View {
           Button(granted ? "已允许 · 查看" : "前往授权") { model.request(screen) }
         }
         Text(
-          screen ? "用于获取菜单栏图标快照。快照只留在内存中，不录音。关闭权限后使用应用图标。" : "用于识别菜单栏图标并打开对应菜单。只有更改分组或排序时才会尝试拖动图标。"
+          screen ? "用于获取菜单栏图标快照。快照只留在内存中，不录音。关闭权限后使用应用图标。" : "用于识别图标、打开菜单和调整排列。应用重启后，空闲时会尝试将错位的常驻图标拖回原区。"
         )
         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         if !screen && !granted {

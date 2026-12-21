@@ -25,8 +25,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       guard oldValue != state else { return }
       trace.notice("state \(String(describing: oldValue), privacy: .public) -> \(String(describing: self.state), privacy: .public)")
       schedulePointerCheck()
-      if state == .closed && (oldValue == .interacting || oldValue == .expanded)
-        && !pendingApps.isEmpty { refreshMembership() }
+      if state == .closed {
+        if oldValue != .floating && !pendingApps.isEmpty { refreshMembership() }
+        schedulePinRestore()
+      } else if state != .floating {
+        stopMembership()
+      }
     }
   }
   @Published var page = 0
@@ -68,7 +72,15 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var timer: Timer?, outsideSince: TimeInterval?
   var verifyJob: Task<Void, Never>?, hoverJob: Task<Void, Never>?, popupJob: Task<Void, Never>?
   var membershipJob: Task<Void, Never>?
-  var pendingApps = [pid_t: ProcessInfoItem]()
+  struct PendingApp {
+    let process: ProcessInfoItem
+    let pins: Set<String>
+  }
+  var pendingApps = [pid_t: PendingApp]()
+  private var appObservation: NSKeyValueObservation?
+  var pendingPins = [String: Item]()
+  var pinJob: Task<Void, Never>?
+  var restoringPin = false
   var menuOpen = false, layoutSession = false
   var monitorPopup = false, lastPopupCheck: TimeInterval = 0
   let menuProbe = Discovery()
@@ -198,10 +210,16 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     dc.addObserver(
       self, selector: #selector(unlockScreen), name: .init("com.apple.screenIsUnlocked"),
       object: nil)
-    for event in [
-      NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
-    ] {
-      wc.addObserver(self, selector: #selector(appListChanged), name: event, object: nil)
+    // NSWorkspace launch/terminate notifications omit accessory-only apps.
+    // Observe the indexed changes so menu-only utilities also get a lifecycle.
+    appObservation = NSWorkspace.shared.observe(\.runningApplications, options: [.old, .new]) {
+      [weak self] _, change in
+      let removed = change.oldValue ?? []
+      let added = change.newValue ?? []
+      Task { @MainActor in
+        for app in removed where app.isTerminated { self?.appListChanged(app, quitting: true) }
+        for app in added { self?.appListChanged(app, quitting: false) }
+      }
     }
     if supported {
       shortcuts.start { [weak self] id in self?.useShortcut(id) }
@@ -304,6 +322,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     return .terminateLater
   }
   func applicationWillTerminate(_ notification: Notification) {
+    appObservation?.invalidate()
     NotificationCenter.default.removeObserver(self)
     NSWorkspace.shared.notificationCenter.removeObserver(self)
     DistributedNotificationCenter.default().removeObserver(self)
@@ -345,7 +364,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       snapshotJob?.cancel()
     }
     if wasAX && !ax {
-      let managed = foldAfterScan || foldedBeforeSleep || (state != .expanded && state != .paused)
+      let managed = restoringPin || foldAfterScan || foldedBeforeSleep || (state != .expanded && state != .paused)
+      stopMembership(clear: true)
       clear()
       // Preserve an explicit "展开全部" as well as an ongoing layout edit.
       resumeAfterGrant = !ordinary && managed
@@ -468,6 +488,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     rescanJob?.cancel()
     if busy { busy = false }
     if moving { moving = false }
+    restoringPin = false
     closeWhenFinished = false
     pendingReveal = nil
     stripHover = false
@@ -495,8 +516,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   func expand() {
     resumeAfterGrant = false
     cancelJobs()
-    membershipJob?.cancel()
-    pendingApps.removeAll()
+    stopMembership()
     narrow()
     if state != .paused && state != .expanded { state = .expanded }
     updateSymbol()
@@ -505,6 +525,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     guard supported, !moving else { return }
     missedEntry = false
     expand()
+    stopMembership(clear: true)
     state = state == .paused && supported ? .expanded : .paused
     defaults.set(state == .paused, forKey: "paused")
     updateSymbol()
@@ -623,10 +644,10 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if !capture { nextImages.removeAll() }
       // An interrupted batch still has actionable rows and reusable icons.
       layoutReady = complete && isCapturing == capture
-      if items != found { items = found }
       expandedBounds = markers
       var next = layout
-      next.register(found, bounds: markers, manual: true)
+      next.register(found, bounds: markers, previous: items)
+      if items != found { items = found }
       if layout != next { layout = next }
       if images != nextImages { images = nextImages }
       save()
@@ -700,7 +721,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   func cancelQueuedEntry() {
     if pendingReveal != .preview { pendingReveal = nil }
   }
-  private func closeMarkers() {
+  func closeMarkers() {
     dwell.suppress()
     cancelJobs()
     widen(b)
@@ -748,7 +769,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     strip.items = []
   }
   @objc func suspend(_ note: Notification? = nil) {
-    foldedBeforeSleep = foldedBeforeSleep || resumeAfterGrant || foldAfterScan
+    foldedBeforeSleep = foldedBeforeSleep || resumeAfterGrant || foldAfterScan || restoringPin
       || (state != .expanded && state != .paused)
     trace.notice("suspend \(note?.name.rawValue ?? "-", privacy: .public) locked=\(self.screenLocked) fold=\(self.foldedBeforeSleep)")
     if screenLocked {
@@ -768,11 +789,16 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       changedWhileLocked = pending
     }
     screenLocked = true
+    if moving {
+      actionJob?.cancel()
+      changedWhileLocked = true
+      foldedBeforeLock = foldedBeforeLock || restoringPin
+    }
     stripHover = false
     snapshotJob?.cancel()
     snapshotJob = nil
     verifyJob?.cancel()
-    membershipJob?.cancel()
+    stopMembership()
     positionJob?.cancel()
     if state == .interacting { changedWhileLocked = true }
     if state == .expanded && (busy || foldAfterScan) {
@@ -800,6 +826,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if !refresh {
       if state == .floating { refreshStripImages(strip.items) }
       if !pendingApps.isEmpty { refreshMembership() }
+      schedulePinRestore()
     }
     guard refresh, supported, state != .paused else { return }
     // The menu bar slides back in after unlock. Measure it once it settles.
@@ -860,7 +887,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     // Wake and display notifications often arrive as a burst.
     // The first callback expands the markers temporarily to measure them.
     let closed =
-      foldedBeforeSleep || resumeAfterGrant || foldAfterScan || state == .closed || state == .floating
+      foldedBeforeSleep || resumeAfterGrant || foldAfterScan || restoringPin || state == .closed || state == .floating
       || state == .normal || state == .interacting
     foldedBeforeSleep = false
     clear()
@@ -924,20 +951,26 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     updateSymbol()
   }
-  @objc private func appListChanged(_ notification: Notification) {
-    guard
-      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-    else { return }
-    let quitting = notification.name == NSWorkspace.didTerminateApplicationNotification
+  private func appListChanged(_ app: NSRunningApplication, quitting: Bool) {
+    guard app != .current else { return }
     entryMoved()
     if quitting {
       AppIcons.clear(app.processIdentifier)
       pendingApps.removeValue(forKey: app.processIdentifier)
+      pendingPins = pendingPins.filter { $0.value.pid != app.processIdentifier }
       if items.contains(where: { $0.pid == app.processIdentifier }) {
         items.removeAll { $0.pid == app.processIdentifier }
         let ids = Set(items.map(\.id))
         images = images.filter { ids.contains($0.key) }
         refreshVisibleStrip()
+      } else if !shortcuts.conflict.isEmpty && !screenLocked {
+        syncShortcuts()
+      }
+    } else if state != .paused, ax, let process = ProcessInfoItem.process(app) {
+      // A transient first observation must not authorize a future drag.
+      let pins = layout.pinIDs(for: process.bundle)
+      if !ordinary || !pins.isEmpty {
+        pendingApps[process.pid] = PendingApp(process: process, pins: pins)
       }
     }
     guard !screenLocked else { changedWhileLocked = true; return }
@@ -945,12 +978,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       && page == 1 && window?.isVisible == true
     {
       rescanSoon(background: layoutReady && !items.isEmpty)
-    } else if !quitting, !ordinary,
-      state == .floating || state == .closed || state == .interacting || foldAfterScan,
-      let process = ProcessInfoItem.process(app)
-    {
-      pendingApps[process.pid] = process
-      if state == .closed || state == .floating { refreshMembership() }
+    } else if !quitting, pendingApps[app.processIdentifier] != nil,
+      state == .closed || state == .floating {
+      refreshMembership()
     }
   }
   func rescanSoon(

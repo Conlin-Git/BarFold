@@ -30,18 +30,111 @@ extension Coordinator {
     place(source, in: markers.zone(source.frame.midX), relativeTo: target)
   }
 
-  // Never replay a drag on launch or after a failed check.
+  // Only a newly launched, unambiguous third-party extra can enqueue a
+  // restore. Loading a file, refreshing or waking never replays a drag.
+  private var canRestore: Bool {
+    supported && ax && !screenLocked && !entryObstructed && !layoutSession
+      && !busy && !moving && !menuOpen && !stripHover && !defaults.bool(forKey: "pending")
+      && (state == .closed || (state == .floating && persistent))
+  }
+  private var physicalInputIdle: Bool {
+    guard let any = CGEventType(rawValue: ~0) else { return false }
+    return CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any) >= 1.5
+  }
+  private var inputIdle: Bool {
+    physicalInputIdle && NSEvent.pressedMouseButtons == 0
+      && NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+      && menuScreen(NSEvent.mouseLocation) == nil
+  }
+  private func ownsPin(_ item: Item) -> Bool {
+    item.canRestorePin && items.contains { $0.id == item.id && $0.pid == item.pid && $0.bundle == item.bundle }
+      && layout.rules.contains { $0.id == item.id && $0.displacedTo != nil }
+      && NSRunningApplication.runningApplications(withBundleIdentifier: item.bundle)
+        .filter { !$0.isTerminated }.map(\.processIdentifier) == [item.pid]
+  }
+  func schedulePinRestore() {
+    guard pinJob == nil, !pendingPins.isEmpty, !screenLocked, ax else { return }
+    pinJob = Task { [weak self] in
+      defer { if !Task.isCancelled { self?.pinJob = nil } }
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(1))
+        guard let self, !Task.isCancelled, let candidate = pendingPins.values.first else { return }
+        if state == .floating && !persistent { return }
+        guard ownsPin(candidate) else { pendingPins[candidate.id] = nil; continue }
+        guard canRestore, inputIdle, let before = collapsedMarkers(),
+          NSScreen.screens.first?.quartzBand.contains(before.entry) == true,
+          await menuInteractionIdle(), !Task.isCancelled, canRestore, inputIdle,
+          let after = collapsedMarkers(), before.matches(after),
+          pendingPins[candidate.id] == candidate, ownsPin(candidate)
+        else { continue }
+        // Consume this request before expanding. A cancellation, including a
+        // failed hit test, leaves the original reachable from the strip.
+        pendingPins[candidate.id] = nil
+        pendingApps[candidate.pid] = nil
+        pinJob = nil
+        beginPinRestore(candidate)
+        return
+      }
+    }
+  }
+  private func beginPinRestore(_ candidate: Item) {
+    expand()
+    restoringPin = true
+    moving = true
+    let ticket = serial
+    actionJob = Task {
+      defer { if ticket == serial { finishPinRestore() } }
+      try? await Task.sleep(for: .milliseconds(200))
+      guard !Task.isCancelled, ticket == serial, inputIdle, ownsPin(candidate),
+        let before = actualBounds() else { return }
+      let found = await discovery.scan(ProcessInfoItem.targets([candidate]), y: before.entry.midY)
+      guard !Task.isCancelled, ticket == serial, inputIdle, ownsPin(candidate),
+        let after = actualBounds(), before.matches(after),
+        let item = found.first(where: { $0.id == candidate.id && $0.pid == candidate.pid }),
+        item.canRestorePin else { return }
+      if after.zone(item.frame.midX) != layout.rules.first(where: { $0.id == item.id })?.displacedTo {
+        recordPinPosition(item, bounds: after)
+        return
+      }
+      moving = false
+      place(item, in: .pinned, automatic: true)
+    }
+  }
+  private func recordPinPosition(_ item: Item, bounds: Boundaries) {
+    guard let index = items.firstIndex(where: { $0.id == item.id && $0.pid == item.pid }),
+      let rule = layout.rules.firstIndex(where: { $0.id == item.id && $0.zone == .pinned })
+    else { return }
+    items[index] = item
+    layout.rules[rule].observe(item, in: bounds.zone(item.frame.midX), preservePin: true)
+    expandedBounds = bounds
+    save()
+  }
+  private func finishPinRestore() {
+    moving = false
+    restoringPin = false
+    if !screenLocked, state == .expanded, !entryObstructed, ax { closeMarkers() }
+  }
+
   func place(
-    _ item: Item, in zone: Zone, remaining: [String] = [], relativeTo neighbor: Item? = nil
+    _ item: Item, in zone: Zone, remaining: [String] = [], relativeTo neighbor: Item? = nil,
+    automatic: Bool = false
   ) {
-    guard supported, ax, item.movable, !moving, !busy, state == .expanded, !entryObstructed,
+    guard supported, ax, item.movable, !moving, !busy, state == .expanded, !entryObstructed, !screenLocked,
       let main = NSScreen.screens.first
     else { return }
     guard let markers = actualBounds() else {
       message = "无法确认分隔位置，请按住 ⌘ 拖动图标后刷新。"
       return
     }
-    guard neighbor != nil || markers.zone(item.frame.midX) != zone else { return }
+    if neighbor == nil && markers.zone(item.frame.midX) == zone {
+      if !automatic, items.contains(item),
+        let index = layout.rules.firstIndex(where: { $0.id == item.id && $0.displacedTo == zone }) {
+        layout.rules[index].observe(item, in: zone, preservePin: false)
+        pendingPins[item.id] = nil
+        save()
+      }
+      return
+    }
     guard item.frame.minX >= 0,
       item.frame.maxX < main.frame.width,
       item.frame.minY >= 0, item.frame.minY < main.safeAreaInsets.top + 32
@@ -77,19 +170,21 @@ extension Coordinator {
     serial += 1
     let token = serial
     moving = true
-    message = "正在核对位置，请暂时不要移动鼠标。"
+    if !automatic { message = "正在核对位置，请暂时不要移动鼠标。" }
     let initial = NSEvent.mouseLocation
     actionJob = Task {
       defer {
         if token == serial {
           moving = false
-          if closeWhenFinished {
+          if automatic {
+            finishPinRestore()
+          } else if closeWhenFinished {
             closeWhenFinished = false
             collapse()
           }
         }
       }
-      try? await Task.sleep(for: .milliseconds(380))
+      try? await Task.sleep(for: .milliseconds(automatic ? 65 : 380))
       guard token == serial, !Task.isCancelled else { return }
       let targets = [item] + (neighbor.map { [$0] } ?? [])
       let latest = await discovery.scan(ProcessInfoItem.targets(targets), y: from.y)
@@ -100,8 +195,10 @@ extension Coordinator {
           return
         }
       }
+      if automatic, !(await menuInteractionIdle()) { return }
       guard latest.contains(item), await discovery.hitTest(item),
-        token == serial, !Task.isCancelled, !entryObstructed, AXIsProcessTrusted(),
+        token == serial, !Task.isCancelled, !screenLocked, !entryObstructed, AXIsProcessTrusted(),
+        !automatic || (restoringPin && ownsPin(item) && inputIdle && NSMenu.menuBarVisible()),
         let now = actualBounds(), markers.matches(now),
         let process = NSRunningApplication(processIdentifier: item.pid),
         process.bundleIdentifier == item.bundle,
@@ -125,29 +222,63 @@ extension Coordinator {
         let drag = event(.leftMouseDragged, to)
       else { return }
       defaults.set(true, forKey: "pending")
-      down.post(tap: .cghidEventTap)
-      try? await Task.sleep(for: .milliseconds(45))
-      if !Task.isCancelled { start.post(tap: .cghidEventTap) }
-      try? await Task.sleep(for: .milliseconds(45))
-      if !Task.isCancelled { drag.post(tap: .cghidEventTap) }
-      try? await Task.sleep(for: .milliseconds(60))
-      if Task.isCancelled {
-        event(.leftMouseUp, from)?.post(tap: .cghidEventTap)
-        return
+      // Only an actual interruption of the process should leave this flag
+      // for the next launch. Normal failures already report their result.
+      defer { defaults.set(false, forKey: "pending") }
+      // Our own mouse-down resets the system idle time. Check the pointer
+      // against the last posted location and watch unrelated input instead.
+      let original = CGEvent(source: nil)?.location
+      func at(_ expected: CGPoint) -> Bool {
+        guard let p = CGEvent(source: nil)?.location else { return false }
+        return hypot(p.x - expected.x, p.y - expected.y) < 1.5
       }
-      end.post(tap: .cghidEventTap)
+      let otherInput: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .scrollWheel,
+        .mouseMoved, .rightMouseDown, .otherMouseDown, .leftMouseUp]
+      let tap: CGEventTapLocation = automatic ? .cgSessionEventTap : .cghidEventTap
+      if automatic { source.localEventsSuppressionInterval = 0 }
+      var expected = from
+      down.post(tap: tap)
+      for (step, delay) in [(start, 45), (drag, 45), (end, 60)] {
+        try? await Task.sleep(for: .milliseconds(delay))
+        guard !Task.isCancelled, !screenLocked, token == serial, !process.isTerminated,
+          !automatic || (at(expected) && otherInput.allSatisfy {
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) > 0.25
+          })
+        else {
+          let returnTo = at(expected) ? original : CGEvent(source: nil)?.location
+          event(.leftMouseUp, from)?.post(tap: tap)
+          if automatic, let returnTo {
+            try? await Task.sleep(for: .milliseconds(20))
+            if at(from) { CGWarpMouseCursorPosition(returnTo) }
+          }
+          break
+        }
+        step.post(tap: tap)
+        expected = step.location
+      }
+      if automatic, let original {
+        try? await Task.sleep(for: .milliseconds(20))
+        if at(to) { CGWarpMouseCursorPosition(original) }
+      }
       try? await Task.sleep(for: .milliseconds(340))
       guard token == serial, !Task.isCancelled else { return }
       // A saved preferred position is not evidence that a native drag landed.
       // Only publish a scan bracketed by stable, live marker positions.
       let startBounds = actualBounds()
-      let result = await discovery.scan(ProcessInfoItem.running(), y: from.y)
+      let result = await discovery.scan(
+        automatic ? ProcessInfoItem.targets([item]) : ProcessInfoItem.running(), y: from.y)
       guard token == serial, !Task.isCancelled else { return }
       guard !entryObstructed, AXIsProcessTrusted(), let startBounds,
         let after = actualBounds(), startBounds.matches(after),
         result.contains(where: { $0.id == item.id && $0.pid == item.pid && $0.unique })
       else {
         message = "无法核对移动后的排列，请刷新图标。"
+        return
+      }
+      if automatic {
+        if let current = result.first(where: { $0.id == item.id && $0.pid == item.pid }) {
+          recordPinPosition(current, bounds: after)
+        }
         return
       }
       let success = Interaction.confirmMove(
@@ -157,15 +288,14 @@ extension Coordinator {
         images = images.filter { reusable.contains($0.key) }
       }
       expandedBounds = after
+      layout.register(result, bounds: after, previous: items, moved: success ? item.id : nil)
       items = result
-      layout.register(result, bounds: after, manual: true)
       metrics = "已识别 \(items.count) 个图标 · \(images.count) 个快照"
       save()
       message =
         success
         ? (neighbor == nil ? "分组已更新" : "菜单栏顺序已更新")
         : "没有确认移动成功，请按住 ⌘ 手动拖动后刷新。"
-      defaults.set(false, forKey: "pending")
       if success, let next = remaining.first, hideCandidates.contains(next),
         let target = result.first(where: { $0.id == next })
       {

@@ -49,9 +49,9 @@ struct Interaction {
 
   // A collapsed bar puts both groups off the left edge. Never infer membership
   // in the visible strip if its boundary is still in transition.
-  static func collapsedZone(_ icon: CGRect, left: CGRect?) -> Zone {
-    guard icon.maxX <= 0 else { return .pinned }
-    guard let left, left.maxX <= 0, icon.minX >= left.maxX - 1 else { return .hidden }
+  static func collapsedZone(_ icon: CGRect, left: CGRect?, screenMinX: CGFloat = 0) -> Zone {
+    guard icon.maxX <= screenMinX else { return .pinned }
+    guard let left, left.maxX <= screenMinX, icon.minX >= left.maxX - 1 else { return .hidden }
     return .folded
   }
   static func confirmMove(
