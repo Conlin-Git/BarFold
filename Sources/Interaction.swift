@@ -84,6 +84,15 @@ struct Interaction {
   static func permitsClick(normal: Bool, trigger: BarTrigger, onEntry: Bool) -> Bool {
     onEntry || (!normal && trigger == .click)
   }
+  // Icons the notch hides even while the bar is folded. Folded icons only matter
+  // when they unfold into the menu bar instead of the strip.
+  static func covered(_ items: [Item], by notch: CGRect, bounds: Boundaries, folded: Bool) -> [Item] {
+    items.filter { item in
+      let zone = bounds.zone(item.frame.midX)
+      return (zone == .pinned || (folded && zone == .folded))
+        && item.frame.intersection(notch).width > item.frame.width / 3
+    }
+  }
   static func blank(_ point: CGPoint, on band: CGRect, excluding regions: [CGRect]) -> Bool {
     band.contains(point) && !regions.contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
   }
@@ -177,6 +186,30 @@ struct Dwell {
       return true
     }
     return false
+  }
+}
+
+// One trackpad swipe or turn of the wheel opens or closes the bar at most once.
+struct ScrollGesture {
+  enum Direction { case down, up }
+  private var total: CGFloat = 0
+  private var fired = false
+  private var last: TimeInterval?
+  // A positive delta means the fingers or the wheel moved towards the user.
+  mutating func feed(_ delta: CGFloat, precise: Bool, began: Bool, now: TimeInterval) -> Direction? {
+    // A mouse wheel reports no phases. A pause separates its turns.
+    if began || last.map({ now - $0 > 0.35 }) != false {
+      total = 0
+      fired = false
+    }
+    last = now
+    guard !fired, delta.isFinite, delta != 0 else { return nil }
+    if (delta < 0) != (total < 0) { total = 0 }
+    total += delta
+    // The slowest step of a wheel is a tenth of a line.
+    guard abs(total) >= (precise ? 12 : 0.09) else { return nil }
+    fired = true
+    return total > 0 ? .down : .up
   }
 }
 

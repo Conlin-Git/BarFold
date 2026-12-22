@@ -307,3 +307,20 @@ precondition([0, 3, 6].map { Interaction.refreshDelay(unchanged: $0, hovering: f
 precondition(Interaction.refreshDelay(unchanged: 8, hovering: true, lowPower: true) == 4)
 precondition(Interaction.fallbackBounds(width: 1440, height: 24, offsets: [500, 300, 100],
   origin: CGPoint(x: -1440, y: -40))?.entry.origin == CGPoint(x: -100, y: -40))
+
+var swipe = ScrollGesture()
+precondition(swipe.feed(0, precise: true, began: true, now: 1) == nil)
+precondition(swipe.feed(5, precise: true, began: false, now: 1.02) == nil)
+precondition(swipe.feed(-2, precise: true, began: false, now: 1.03) == nil, "反向轻触不应累计")
+precondition(swipe.feed(7, precise: true, began: false, now: 1.04) == nil)
+precondition(swipe.feed(6, precise: true, began: false, now: 1.06) == .down)
+for i in 0..<20 {
+  precondition(swipe.feed(-30, precise: true, began: false, now: 1.08 + Double(i) * 0.02) == nil, "一次手势只响应一次")
+}
+precondition(swipe.feed(-14, precise: true, began: true, now: 1.6) == .up)
+precondition(swipe.feed(.nan, precise: true, began: true, now: 1.7) == nil)
+var wheel = ScrollGesture()
+precondition(wheel.feed(0.1, precise: false, began: false, now: 5) == .down)
+precondition(wheel.feed(-1, precise: false, began: false, now: 5.2) == nil)
+precondition(wheel.feed(-1, precise: false, began: false, now: 5.6) == .up)
+print("PASS · 触控板和滚轮每次手势只展开或收起一次，忽略抖动、余量和异常值")

@@ -157,7 +157,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   @Published private(set) var source = UpdateSource.github
   @Published private(set) var inSession = false
   @Published var ready = false
-  @Published var status = "准备检查更新"
+  @Published var status = L("准备检查更新")
   @Published var available: String?
   @Published var last: Date?
   @Published var automatic = false
@@ -184,13 +184,13 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
     if source == .github {
       let configured = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
       guard let url = UpdateSource.githubFeed(configured) else {
-        fail("此版本未配置 GitHub 更新地址，可切换到本地目录。")
+        fail(L("此版本未配置 GitHub 更新地址，可切换到本地目录。"))
         return
       }
       connect(url)
       return
     }
-    status = "正在准备本地更新目录…"
+    status = L("正在准备本地更新目录…")
     if let directoryOverride {
       directory = directoryOverride
     } else if let path = UserDefaults.standard.string(forKey: "updatesFolder") {
@@ -205,7 +205,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
       server.start { [weak self, weak server] url in
         guard let self, let server, self.bridge === server else { return }
         guard let url, let endpoint = URL(string: url) else {
-          self.fail("无法启动本机更新服务")
+          self.fail(L("无法启动本机更新服务"))
           return
         }
         self.connect(endpoint)
@@ -236,9 +236,9 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
     }
     ready = controller?.updater.canCheckForUpdates ?? false
     if source == .github {
-      status = "可从 GitHub Releases 检查更新"
+      status = L("可从 GitHub Releases 检查更新")
     } else {
-      status = hasFeed ? "已连接本地更新目录" : "请将收到的更新清单和安装包放入更新目录"
+      status = hasFeed ? L("已连接本地更新目录") : L("请将收到的更新清单和安装包放入更新目录")
     }
     if probe { controller?.updater.checkForUpdateInformation() }
   }
@@ -262,17 +262,17 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   }
   func choose() {
     guard controller?.updater.sessionInProgress != true else {
-      status = "请先结束正在进行的检查"
+      status = L("请先结束正在进行的检查")
       return
     }
     let picker = NSOpenPanel()
     picker.canChooseDirectories = true
     picker.canChooseFiles = false
-    picker.prompt = "选择更新目录"
+    picker.prompt = L("选择更新目录")
     if picker.runModal() == .OK, let url = picker.url {
       guard FileManager.default.fileExists(atPath: url.appendingPathComponent("appcast.xml").path)
       else {
-        status = "所选目录缺少 appcast.xml"
+        status = L("所选目录缺少 appcast.xml")
         return
       }
       guard controller?.updater.sessionInProgress != true else { return }
@@ -287,10 +287,10 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   func check() {
     guard let c = controller, ready else { return }
     guard hasFeed else {
-      status = "没有找到 appcast.xml，请选择含有更新文件的文件夹"
+      status = L("没有找到 appcast.xml，请选择含有更新文件的文件夹")
       return
     }
-    status = "正在检查更新…"
+    status = L("正在检查更新…")
     if source == .local || c.updater.sessionInProgress {
       c.checkForUpdates(nil)
       return
@@ -305,7 +305,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
       self.pathCheck = nil
       self.ready = c.updater.canCheckForUpdates
       guard path.status != .unsatisfied else {
-        self.status = "未连接网络，请联网后重试，或选择本地更新目录。"
+        self.status = L("未连接网络，请联网后重试，或选择本地更新目录。")
         return
       }
       if self.ready { c.checkForUpdates(nil) }
@@ -342,7 +342,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   ) throws {
     guard source.accepts(item.fileURL?.absoluteURL, from: feed) else {
       throw NSError(domain: "BarFold.Updates", code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "安装包地址与当前更新来源不符。"])
+        userInfo: [NSLocalizedDescriptionKey: L("安装包地址与当前更新来源不符。")])
     }
   }
   var supportsGentleScheduledUpdateReminders: Bool { true }
@@ -358,7 +358,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
   func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) { readFeed = true }
   func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
     found = item.displayVersionString
-    status = "发现新版本 " + item.displayVersionString
+    status = L("发现新版本 ") + item.displayVersionString
     if probe { archiveURL = item.fileURL?.absoluteURL }
   }
   func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) { prepare?() }
@@ -375,7 +375,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
       if let found, readFeed {
         guard let url = archiveURL, UpdateSource.local.accepts(url, from: feed)
         else {
-          fail("清单中的下载地址不属于本机目录")
+          fail(L("清单中的下载地址不属于本机目录"))
           return
         }
         Task {
@@ -385,7 +385,7 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
               contentsOf: directory.appendingPathComponent(url.lastPathComponent))
             guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty, data == expected
             else {
-              fail("归档数据不一致")
+              fail(L("归档数据不一致"))
               return
             }
             print("ENCLOSURE", url.lastPathComponent, data.count)
@@ -399,15 +399,15 @@ final class UpdateService: NSObject, ObservableObject, SPUUpdaterDelegate,
         print("CURRENT")
         exit(0)
       }
-      fail(e?.description ?? "未验证更新源")
+      fail(e?.description ?? L("未验证更新源"))
       return
     }
     if let e, !current {
-      status = hasFeed ? e.localizedDescription : "未找到本地更新清单"
+      status = hasFeed ? e.localizedDescription : L("未找到本地更新清单")
     } else if found == nil {
-      status = "当前已是最新版本"
+      status = L("当前已是最新版本")
     } else {
-      status = "已完成检查"
+      status = L("已完成检查")
     }
     found = nil
     readFeed = false

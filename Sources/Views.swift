@@ -37,64 +37,32 @@ struct StripView: View {
   @State private var pressed: String?
   @AppStorage("glassStrip") private var glass = false
   @AppStorage("gap") var gap = 4.0
+  @AppStorage("stripColumns") private var columns = 0
   @AppStorage("keepStrip") var keep = false
   var body: some View {
-    HStack(spacing: 0) {
-      if strip.items.isEmpty {
+    let cells = strip.cells
+    let rows = strip.rows(gap: gap, columns: max(0, columns))
+    HStack(alignment: .top, spacing: 0) {
+      if cells.isEmpty {
         Button("选择要隐藏的图标") { model?.editLayout() }
-          .buttonStyle(.plain).frame(maxWidth: .infinity)
-      } else {
-        ScrollViewReader { reader in
-          ScrollView(.horizontal, showsIndicators: false) {
+          .buttonStyle(.plain).frame(maxWidth: .infinity).frame(height: Geometry.stripHeight)
+      } else if rows.count > 1 {
+        VStack(alignment: .leading, spacing: 0) {
+          ForEach(rows, id: \.lowerBound) { row in
             HStack(spacing: 0) {
-              ForEach(Array(strip.items.enumerated()), id: \.element.id) { i, item in
-                Button {
-                  model?.activate(item)
-                } label: {
-                  ItemIcon(item: item, image: strip.images[item.id], inStrip: true)
-                    .frame(width: Geometry.cellWidth(item.frame.width, gap: gap), height: 34)
-                    .clipped()
-                    .background(
-                      strip.focused == i ? Color.accentColor.opacity(0.19) : .clear,
-                      in: RoundedRectangle(cornerRadius: 6)
-                    )
-                    .contentShape(Rectangle())
-                }.buttonStyle(StripButtonStyle()).help(item.name).accessibilityLabel(item.name).id(
-                  i
-                )
-                .scaleEffect(pressed == item.id ? 0.9 : 1)
-                .overlay(SecondaryClick {
-                  pressed = item.id
-                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { pressed = nil }
-                  model?.activate(item, secondary: true)
-                })
-                .onHover {
-                  if $0 { strip.focused = i } else if strip.focused == i { strip.focused = -1 }
-                }
-              }
-            }
-          }.mask {
-            GeometryReader { proxy in
-              let width = strip.items.reduce(CGFloat.zero) { $0 + Geometry.cellWidth($1.frame.width, gap: gap) }
-              if width > proxy.size.width {
-                let edge = min(0.15, 12 / max(1, proxy.size.width))
-                LinearGradient(stops: [
-                  .init(color: .black.opacity(0.3), location: 0),
-                  .init(color: .black, location: edge),
-                  .init(color: .black, location: 1 - edge),
-                  .init(color: .black.opacity(0.3), location: 1)
-                ], startPoint: .leading, endPoint: .trailing)
-              } else { Color.black }
-            }
-          }.onValueChange(of: strip.focused) { value in if value >= 0 { reader.scrollTo(value) } }
-        }
+              ForEach(Array(cells.enumerated())[row], id: \.element.id) { cell($0, $1) }
+            }.frame(height: Geometry.stripHeight)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+      } else {
+        single(cells)
       }
       Button {
         model?.setPinned(!keep)
       } label: {
         Image(systemName: keep ? "lock.open.fill" : "lock.fill")
           .font(.system(size: 14)).frame(width: 34, height: 34).contentShape(Rectangle())
-      }.buttonStyle(StripButtonStyle())
+      }.buttonStyle(StripButtonStyle()).frame(height: Geometry.stripHeight)
         .accessibilityLabel(keep ? "解除锁定" : "锁定工具条")
         .help(keep ? "解除锁定" : "锁定工具条，始终显示并刷新图标")
       Button {
@@ -102,8 +70,9 @@ struct StripView: View {
       } label: {
         Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 36, height: 34)
           .contentShape(Rectangle())
-      }.buttonStyle(StripButtonStyle()).help("BarFold 菜单").accessibilityLabel("BarFold 菜单")
-    }.frame(height: Geometry.stripHeight)
+      }.buttonStyle(StripButtonStyle()).frame(height: Geometry.stripHeight)
+        .help("BarFold 菜单").accessibilityLabel("BarFold 菜单")
+    }.frame(height: Geometry.stripHeight * CGFloat(max(1, rows.count)))
       .onHover { inside in
         guard let model else { return }
         // Let the running capture loop adjust its cadence without restarting a scan.
@@ -118,6 +87,84 @@ struct StripView: View {
       .clipShape(RoundedRectangle(cornerRadius: 15))
       .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.12)))
       .onValueChange(of: gap) { _ in model?.fitStrip() }
+      .onValueChange(of: columns) { _ in model?.fitStrip() }
+  }
+  private func single(_ cells: [StripCell]) -> some View {
+    ScrollViewReader { reader in
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 0) {
+          ForEach(Array(cells.enumerated()), id: \.element.id) { i, item in cell(i, item).id(i) }
+        }.frame(height: Geometry.stripHeight)
+      }.mask {
+        GeometryReader { proxy in
+          let width = cells.reduce(CGFloat.zero) { $0 + $1.width(gap: gap) }
+          if width > proxy.size.width {
+            let edge = min(0.15, 12 / max(1, proxy.size.width))
+            LinearGradient(stops: [
+              .init(color: .black.opacity(0.3), location: 0),
+              .init(color: .black, location: edge),
+              .init(color: .black, location: 1 - edge),
+              .init(color: .black.opacity(0.3), location: 1)
+            ], startPoint: .leading, endPoint: .trailing)
+          } else { Color.black }
+        }
+      }.onValueChange(of: strip.focused) { value in if value >= 0 { reader.scrollTo(value) } }
+    }
+  }
+  private func badge(_ cell: StripCell) -> String? {
+    switch cell {
+    case .item(let item, _): return strip.badges[item.id].map(Badges.short)
+    case .folder(_, let items, let open):
+      return open ? nil : Badges.combined(items.compactMap { strip.badges[$0.id] })
+    }
+  }
+  private func title(_ cell: StripCell) -> String {
+    switch cell {
+    case .item(let item, _): return model?.layout.title(item) ?? item.name
+    case .folder(let folder, let items, _): return L("\(folder.name)，\(items.count) 个图标")
+    }
+  }
+  private func cell(_ i: Int, _ cell: StripCell) -> some View {
+    let mark = badge(cell)
+    var inside = false
+    if case .item(_, let folder) = cell { inside = folder != nil }
+    return Button {
+      model?.press(cell)
+    } label: {
+      Group {
+        switch cell {
+        case .item(let item, _): ItemIcon(item: item, image: strip.images[item.id], inStrip: true)
+        case .folder(_, let items, let open): FolderIcon(items: items, images: strip.images, open: open)
+        }
+      }
+      .frame(width: cell.width(gap: gap), height: 34)
+      .clipped()
+      .background(inside ? Color.accentColor.opacity(0.13) : .clear)
+      .background(
+        strip.focused == i ? Color.accentColor.opacity(0.19) : .clear,
+        in: RoundedRectangle(cornerRadius: 6)
+      )
+      .contentShape(Rectangle())
+    }.buttonStyle(StripButtonStyle()).help(title(cell))
+      .accessibilityLabel(title(cell))
+      .accessibilityValue(mark.map { $0 == "•" ? L("有未读") : L("\($0) 条未读") } ?? "")
+      .overlay(alignment: .bottomTrailing) {
+        if strip.numbered && i < 9 {
+          Text("\(i + 1)").font(.system(size: 8, weight: .bold)).monospacedDigit()
+            .padding(.horizontal, 3).background(.regularMaterial, in: Capsule())
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+      }
+      .overlay(alignment: .topTrailing) { if let mark { BadgeMark(text: mark) } }
+      .scaleEffect(pressed == cell.id ? 0.9 : 1)
+      .overlay(SecondaryClick {
+        pressed = cell.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { pressed = nil }
+        model?.press(cell, secondary: true)
+      })
+      .onHover {
+        if $0 { strip.focused = i } else if strip.focused == i { strip.focused = -1 }
+      }
   }
 }
 
@@ -135,12 +182,12 @@ struct UpdateView: View {
       HStack {
         Text("BarFold " + version).font(.headline)
         Spacer()
-        Button(service.available.map { "查看 " + $0 } ?? "检查更新…") { service.check() }.buttonStyle(
+        Button(service.available.map { L("查看 ") + $0 } ?? L("检查更新…")) { service.check() }.buttonStyle(
           SettingsAction(width: 156)
         ).disabled(!service.ready)
       }
       Text(service.status).foregroundStyle(.secondary).textSelection(.enabled)
-      if let date = service.last { Text("上次检查 " + date.formatted()).font(.caption) }
+      if let date = service.last { Text(L("上次检查 ") + date.formatted()).font(.caption) }
       Divider()
       Toggle("每天自动检查更新", isOn: Binding(get: { service.automatic }, set: service.setAutomatic))
       Text("发现新版时显示更新说明，可选择安装、稍后提醒或跳过。").font(.callout).foregroundStyle(.secondary)
@@ -170,7 +217,7 @@ struct UpdateView: View {
 extension Coordinator {
   func renderSettings() {
     do {
-      for i in 0...4 {
+      for i in 0...5 {
         page = i
         let view = NSHostingView(rootView: Preferences(model: self))
         view.frame = NSRect(x: 0, y: 0, width: 860, height: 660)
@@ -234,14 +281,14 @@ struct LayoutTable: View {
       normal
       ? model.items.compactMap { rules[$0.id] }
       : model.layout.rules.filter { current[$0.id] != nil }
-    let rows = candidates.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
-    let offline = model.layout.rules.filter {
-      current[$0.id] == nil && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
-    }
+    let rows = candidates.filter(matches)
+    let offline = model.layout.rules.filter { current[$0.id] == nil && matches($0) }
+    let order = rows.map(\.id)
     VStack(spacing: 0) {
       VStack(spacing: 5) {
         HStack(spacing: 0) {
-          if !normal { Text("始终隐藏").frame(width: 78) }
+          if !normal { Text("始终隐藏").lineLimit(1).minimumScaleFactor(0.7).frame(width: 74) }
+          if !normal { Color.clear.frame(width: 4, height: 1) }
           Text("隐藏").frame(width: hiddenWidth)
           Text("图标").frame(width: 300)
           Text("快捷键").frame(width: shortcutWidth)
@@ -265,10 +312,10 @@ struct LayoutTable: View {
         } else {
           ScrollView {
             LazyVStack(spacing: 2) {
-              ForEach(rows) { rule in row(rule, current[rule.id]) }
+              ForEach(rows) { rule in row(rule, current[rule.id], order) }
               if !offline.isEmpty {
                 DisclosureGroup("未运行的应用（\(offline.count)）") {
-                  ForEach(offline) { rule in row(rule, nil) }
+                  ForEach(offline) { rule in row(rule, nil, []) }
                 }.padding(.top, 6)
               }
             }
@@ -278,25 +325,54 @@ struct LayoutTable: View {
         .background(SettingsStyle.surface(scheme), in: RoundedRectangle(cornerRadius: 15))
         .clipShape(RoundedRectangle(cornerRadius: 15))
       let tip = hub.recordingID != nil
-        ? "请按下组合键。Esc 保留原快捷键，Delete 清除。录制结束后可调整图标。"
-        : (normal ? "同组内拖动可调整菜单栏顺序。勾选隐藏会移动图标，灰色项需手动处理。" : "拖动图标调整工具条顺序。始终隐藏的图标仍可用快捷键打开。")
+        ? L("请按下组合键。Esc 保留原快捷键，Delete 清除。录制结束后可调整图标。")
+        : (normal ? L("同组内拖动可调整菜单栏顺序。⌘ 或 ⇧ 点选多个，右键批量移动。") : L("拖动图标调整工具条顺序。⌘ 或 ⇧ 点选多个，右键批量移动。"))
+      let notice = hub.conflict.isEmpty ? model.coveredNotice : hub.conflict
       HStack(spacing: 6) {
-        Text(hub.conflict.isEmpty ? tip : hub.conflict).lineLimit(1)
+        Text(notice ?? tip).lineLimit(1).help(notice ?? tip)
         Spacer(minLength: 2)
         Text(model.metrics).lineLimit(1).monospacedDigit()
       }.font(.system(size: 11))
-        .foregroundStyle(hub.conflict.isEmpty ? Color.primary.opacity(0.7) : .orange)
+        .foregroundStyle(notice == nil ? Color.primary.opacity(0.7) : .orange)
         .frame(width: 600, height: 24)
       HStack {
         TextField("搜索图标", text: $search).frame(width: 150)
         Button("导入布局…") { model.transferLayout(importing: true) }
         Button("导出布局…") { model.transferLayout(importing: false) }
+        Button("撤销") { model.undoLayout() }.keyboardShortcut("z", modifiers: .command)
+          .disabled(!model.canUndoLayout)
+          .help(model.undoStack.last.map { L("撤销：") + $0.title } ?? L("没有可撤销的布局更改"))
         Button("刷新图标") { model.editLayout() }
-          .buttonStyle(SettingsAction(width: 156))
+          .buttonStyle(SettingsAction(width: 110))
       }
         .disabled(model.moving || model.busy || hub.recordingID != nil)
         .padding(.top, 14)
     }
+  }
+  @ViewBuilder private func folderMenu(_ rule: Rule, _ folder: IconFolder?) -> some View {
+    let targets = model.selection.contains(rule.id) ? model.selection : [rule.id]
+    Divider()
+    Button("用选中的图标新建文件夹…") { model.askFolder(targets) }.disabled(targets.count < 2)
+    if let folders = model.layout.folders, folders.contains(where: { $0.id != folder?.id }) {
+      Menu("放入文件夹") {
+        ForEach(folders.filter { $0.id != folder?.id }) { other in
+          Button(other.name) {
+            model.editFolders(L("放入“\(other.name)”")) { $0.put(targets, into: other.id) }
+          }
+        }
+      }
+    }
+    if let folder {
+      Button("移出文件夹") { model.editFolders(L("移出“\(folder.name)”")) { $0.takeOut(targets) } }
+      Button("重命名文件夹…") { model.askFolder([], rename: folder) }
+      Button("解散文件夹") {
+        model.editFolders(L("解散“\(folder.name)”")) { $0.dissolve(folder.id) }
+      }
+    }
+  }
+  private func matches(_ rule: Rule) -> Bool {
+    search.isEmpty || rule.title.localizedCaseInsensitiveContains(search)
+      || SearchKey(name: rule.title, bundle: "").rank(search) != nil
   }
   func toggle(_ item: Item?, _ rule: Rule, always: Bool) -> some View {
     Toggle(
@@ -325,13 +401,14 @@ struct LayoutTable: View {
             .accessibilityHidden(true).allowsHitTesting(false)
         }
       }
-      .accessibilityLabel(rule.name + (always ? " 始终隐藏" : " 隐藏"))
+      .accessibilityLabel(rule.title + (always ? L(" 始终隐藏") : L(" 隐藏")))
       .disabled(
         item?.movable != true || model.state != .expanded || model.moving || model.busy
           || model.entryObstructed || hub.recordingID != nil)
   }
-  func row(_ rule: Rule, _ item: Item?) -> some View {
-    HStack(spacing: 0) {
+  func row(_ rule: Rule, _ item: Item?, _ order: [String]) -> some View {
+    let folder = normal ? nil : model.layout.folder(of: rule.id)
+    return HStack(spacing: 0) {
       if !normal { toggle(item, rule, always: true) }
       toggle(item, rule, always: false)
       HStack(spacing: 10) {
@@ -343,20 +420,25 @@ struct LayoutTable: View {
           }
         }.frame(width: 48, height: 24, alignment: .center).clipped()
         if showItemNames || item == nil {
-          Text(rule.name).font(.system(size: 12, weight: .medium))
-            .lineLimit(1).truncationMode(.tail).frame(width: 180, alignment: .leading)
+          Text(rule.title).font(.system(size: 12, weight: .medium))
+            .lineLimit(1).truncationMode(.tail)
+            .frame(width: folder == nil ? 180 : 100, alignment: .leading)
+        }
+        if let folder {
+          Label(folder.name, systemImage: "folder").font(.system(size: 10)).lineLimit(1)
+            .foregroundStyle(.secondary).frame(width: 70, alignment: .trailing)
         }
       }.padding(.leading, showItemNames || item == nil ? 60 : 0)
         .frame(width: 300, height: 24, alignment: showItemNames || item == nil ? .leading : .center)
-        .accessibilityElement(children: .ignore).accessibilityLabel(rule.name)
-        .help(rule.name)
+        .accessibilityElement(children: .ignore).accessibilityLabel(rule.title)
+        .help(rule.alias == nil ? rule.name : "\(rule.title)（\(rule.name)）")
         .background(
           SettingsStyle.row(
-            scheme, pinned: rule.zone == .pinned, selected: model.selectedID == rule.id),
+            scheme, pinned: rule.zone == .pinned, selected: model.selection.contains(rule.id)),
           in: RoundedRectangle(cornerRadius: 5)
         )
         .contentShape(Rectangle())
-        .onTapGesture { model.selectedID = rule.id }
+        .onTapGesture { model.select(rule.id, in: order) }
         .draggable(model.dragToken + rule.id)
         .dropDestination(for: String.self) { payload, _ in
           guard payload.count == 1, let value = payload.first, value.hasPrefix(model.dragToken),
@@ -369,7 +451,9 @@ struct LayoutTable: View {
           if normal {
             model.reorderMenu(source, onto: item)
           } else {
+            let before = model.layout
             model.layout.move(source.id, onto: item.id)
+            model.recordRows(L("调整“\(source.name)”的顺序"), before: before)
             model.save()
           }
           return true
@@ -380,15 +464,28 @@ struct LayoutTable: View {
               Button("恢复常驻位置") { model.place(item, in: .pinned) }
                 .disabled(model.moving || model.busy || model.state != .expanded)
             }
+            let targets = model.selection.contains(rule.id) ? model.selection : [rule.id]
+            ForEach(Zone.allCases) { zone in
+              Button(
+                targets.count > 1
+                  ? "将 \(targets.count) 个图标移到\(zone.title)区" : "移到\(zone.title)区"
+              ) { model.moveIcons(targets, to: zone) }
+            }.disabled(model.moving || model.busy || model.state != .expanded)
+            Divider()
             Button("更新此图标") { model.refreshImage(item) }
               .disabled(!model.capture || model.moving || model.busy || model.state != .expanded)
           }
+          Button("重命名…") { model.askName(rule) }
+          if !normal { folderMenu(rule, folder) }
         }
       Group {
         if item == nil {
           Button("移除离线规则") {
+            let before = model.layout, shortcut = hub.keys[rule.id]
             hub.bind(rule.id, nil)
             model.layout.rules.removeAll { $0.id == rule.id }
+            model.layout.takeOut([rule.id])
+            model.recordRows(L("移除“\(rule.name)”的规则"), before: before, shortcut: shortcut)
             model.save()
           }.frame(width: 138)
         } else if item?.isSystemIndicator == true {
@@ -421,6 +518,28 @@ extension View {
 }
 
 extension Coordinator {
+  func select(_ id: String, in order: [String], flags: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
+    if flags.contains(.shift), let start = selectionAnchor.flatMap(order.firstIndex),
+      let end = order.firstIndex(of: id)
+    {
+      selection = Set(order[min(start, end)...max(start, end)])
+      return
+    }
+    if flags.contains(.command) { selection.formSymmetricDifference([id]) } else { selection = [id] }
+    selectionAnchor = id
+  }
+  func rename(_ id: String, to name: String) {
+    let before = layout
+    layout.rename(id, to: name)
+    recordRows(L("重命名图标"), before: before)
+    save()
+  }
+  func askName(_ rule: Rule) {
+    askText(
+      L("重命名“\(rule.name)”"), L("名称只在 BarFold 中显示，也可用于搜索。留空恢复原名。"), rule.title,
+      placeholder: rule.name
+    ) { [weak self] in self?.rename(rule.id, to: $0) }
+  }
   func transferLayout(importing: Bool) {
     guard let window else { return }
     let dialog: NSSavePanel = importing ? NSOpenPanel() : NSSavePanel()
@@ -429,25 +548,27 @@ extension Coordinator {
     dialog.beginSheetModal(for: window) { [weak self] result in
       guard let self, result == .OK, let url = dialog.url else { return }
       guard !moving, !busy else {
-        message = "正在更新图标，请稍后再试。"
+        message = L("正在更新图标，请稍后再试。")
         return
       }
       do {
         if importing {
           var next = try Layout.decode(Data(contentsOf: url)).persisted
           guard state == .expanded, let markers = actualBounds(), markers.valid else {
-            message = "请先展开菜单栏并刷新图标，确认分隔标记可见后再导入布局。"
+            message = L("请先展开菜单栏并刷新图标，确认分隔标记可见后再导入布局。")
             return
           }
           next.register(items, bounds: markers)
+          let before = layout
           layout = next
+          recordRows(L("导入布局"), before: before, imported: true)
           save()
           syncShortcuts()
-          message = "已导入布局，当前分组以系统菜单栏为准。"
+          message = L("已导入布局，当前分组以系统菜单栏为准。")
         } else {
           try JSONEncoder().encode(layout.persisted).write(to: url, options: .atomic)
         }
-      } catch { message = "布局文件处理失败：" + error.localizedDescription }
+      } catch { message = L("布局文件处理失败：") + error.localizedDescription }
     }
   }
 }

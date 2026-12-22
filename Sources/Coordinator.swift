@@ -23,14 +23,25 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published var state = State.expanded {
     didSet {
       guard oldValue != state else { return }
+      if state != .normal { heldOpen = false }
       trace.notice("state \(String(describing: oldValue), privacy: .public) -> \(String(describing: self.state), privacy: .public)")
       schedulePointerCheck()
       if state == .closed {
         if oldValue != .floating && !pendingApps.isEmpty { refreshMembership() }
         schedulePinRestore()
         rememberPins()
+        startBadges()
+        if holdWanted { DispatchQueue.main.async { [weak self] in self?.openHeld() } }
+        if let command = queuedCommand {
+          queuedCommand = nil
+          DispatchQueue.main.async { [weak self] in self?.run(command) }
+        }
       } else if state != .floating {
         stopMembership()
+      }
+      if state != .floating {
+        if strip.numbered { strip.numbered = false }
+        if strip.open != nil { strip.open = nil }
       }
     }
   }
@@ -39,11 +50,19 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published var capture = false
   @Published var login = false
   @Published var message = ""
-  @Published var layout = Layout()
+  @Published var layout = Layout() {
+    didSet { refreshSearch() }
+  }
   @Published var items = [Item]() {
-    didSet { syncShortcuts() }
+    didSet {
+      syncShortcuts()
+      refreshSearch()
+      startBadges()
+    }
   }
   let strip = StripContent()
+  let search = SearchContent()
+  var searchPanel: SearchPanel?
   @Published var images = [String: NSImage]() {
     didSet {
       snapshotHashes = snapshotHashes.filter { images[$0.key] === oldValue[$0.key] }
@@ -54,6 +73,35 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published var busy = false
   private(set) var layoutReady = false
   @Published var moving = false
+  @Published var undoStack = [LayoutUndo]()
+  @Published var automation = Automation()
+  var context: @MainActor (Set<ConditionContext.Sensor>) -> ConditionContext = {
+    ConditionContext.current($0)
+  }
+  @Published var activeRules = Set<UUID>()
+  @Published var holdReason: Condition?
+  @Published var quietReason: Condition?
+  var conditionTimer: Timer?
+  var cameraSeen: TimeInterval?, microphoneSeen: TimeInterval?
+  var mediaGrace: TimeInterval = 8
+  var automationJob: Task<Void, Never>?, holdJob: Task<Void, Never>?
+  var automationDelay = Duration.seconds(1)
+  var powerSource: CFRunLoopSource?
+  // A condition asks for the folded section to stay in the menu bar.
+  @Published var quiet = false
+  var quietWanted = false
+  var holdWanted = false, holdDismissed = false, heldOpen = false
+  var holdResumeAt: TimeInterval?
+  var moveRequest: MoveRequest?
+  var promptPanel: NSPanel?
+  var queuedCommand: Command?
+  var badgeJob: Task<Void, Never>?
+  var badgeDelay = Duration.seconds(8)
+  var readBadges: @Sendable ([String]) async -> [String: String] = Badges.read
+  var dockApps: @MainActor () -> Set<String> = {
+    Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+      .compactMap(\.bundleIdentifier))
+  }
   private var positionTimer: Timer?
   private var positionJob: Task<Void, Never>?
   var monitorMask: NSEvent.EventTypeMask = []
@@ -150,6 +198,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   let dragToken = UUID().uuidString + ":"
   var localMonitor: Any?, globalMonitor: Any?
   var dwell = Dwell()
+  var scroll = ScrollGesture()
   var cachedAt: TimeInterval = 0
   var cachedBand = CGRect.zero
   var activePID: pid_t?
@@ -167,24 +216,25 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     NSMenu.menuBarVisible() ? NSScreen.screens.map(\.quartzBand) : []
   }
   private let positionNote =
-    "菜单栏入口不可见，已展开图标。" + Coordinator.entryAdvice("请在系统设置中检查 BarFold 的显示位置。")
+    L("菜单栏入口不可见，已展开图标。") + Coordinator.entryAdvice(L("请在系统设置中检查 BarFold 的显示位置。"))
   // System Settings has a switch for each menu bar app from macOS 26. Before
   // that an entry is only missing because the menu bar has no room for it.
   static func entryAdvice(
     _ settings: String,
     major: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
   ) -> String {
-    major >= 26 ? settings : "请退出部分菜单栏应用或减小图标间隙，为 BarFold 留出空间。"
+    major >= 26 ? settings : L("请退出部分菜单栏应用或减小图标间隙，为 BarFold 留出空间。")
   }
 
   var shortcuts = ShortcutHub()
-  @Published var selectedID: String?
+  @Published var selection = Set<String>()
+  var selectionAnchor: String?
   @Published var spacing = IconSpacing.current
   @Published var symbolName = "macwindow"
   @Published var menuFeedback = "" {
     didSet { if !menuFeedback.isEmpty { entry?.button?.toolTip = menuFeedback } }
   }
-  @Published var metrics = "正在测量菜单栏…"
+  @Published var metrics = L("正在测量菜单栏…")
   var version: String {
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
   }
@@ -218,16 +268,17 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if FileManager.default.fileExists(atPath: storage.path)
       || FileManager.default.fileExists(atPath: storage.appendingPathExtension("bak").path)
     {
-      do { layout = try Layout.load(storage) } catch { message = "配置读取失败，请核对布局。" }
+      do { layout = try Layout.load(storage) } catch { message = L("配置读取失败，请核对布局。") }
     }
+    loadAutomation()
     entry = make("BarFold.Entry", "BarFold", "chevron.down", #selector(toggle))
     updateSymbol()
     if supported {
-      b = make("BarFold.B", "B · 收纳区右边界", "minus", #selector(toggle))
-      a = make("BarFold.A", "A · 始终隐藏区右边界", "line.3.horizontal.decrease", #selector(layoutMenu))
+      b = make("BarFold.B", L("B · 收纳区右边界"), "minus", #selector(toggle))
+      a = make("BarFold.A", L("A · 始终隐藏区右边界"), "line.3.horizontal.decrease", #selector(layoutMenu))
     } else {
       state = .paused
-      message = "此系统版本仅启用设置和更新。"
+      message = L("此系统版本仅启用设置和更新。")
     }
     if defaults.bool(forKey: "paused") { state = .paused }
     updatePermissions()
@@ -239,6 +290,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         name: NSWindow.didMoveNotification, object: statusWindow)
     }
     let wc = NSWorkspace.shared.notificationCenter
+    wc.addObserver(self, selector: #selector(appSwitched(_:)),
+      name: NSWorkspace.didActivateApplicationNotification, object: nil)
     wc.addObserver(self, selector: #selector(spaceChanged),
       name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
     for event in [
@@ -285,7 +338,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       resumeAfterGrant = first && aggregationPending && !defaults.bool(forKey: "pending")
         && message.isEmpty && state != .paused
       if defaults.bool(forKey: "pending") {
-        message = "上次操作未完成，请核对排列后再收起。"
+        message = L("上次操作未完成，请核对排列后再收起。")
         defaults.set(false, forKey: "pending")
       }
       defaults.set(true, forKey: "welcomed")
@@ -324,15 +377,22 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if symbolName != choice { symbolName = choice }
     let symbol = entrySymbol
     entry?.button?.sendAction(on: entryActionMask)
-    let help = aggregationPending && state != .paused ? "聚合模式等待辅助功能授权，点击查看权限" : "BarFold · " + managementStatus
+    let help = aggregationPending && state != .paused ? L("聚合模式等待辅助功能授权，点击查看权限") : "BarFold · " + (automationStatus ?? managementStatus)
     if entry?.button?.toolTip != help {
       entry?.button?.toolTip = help
       entry?.button?.setAccessibilityHelp(help)
     }
-    guard let button = entry?.button, displayedSymbol != symbol else { return }
-    displayedSymbol = symbol
-    button.image = StatusIcon.image(symbol)
-    button.setAccessibilityLabel("BarFold")
+    let dot = entryDot
+    let shown = dot ? symbol + "•" : symbol
+    guard let button = entry?.button, displayedSymbol != shown else { return }
+    displayedSymbol = shown
+    let image = StatusIcon.image(symbol)
+    button.image = dot ? image.map(StatusIcon.dotted) : image
+    button.setAccessibilityLabel(dot ? L("BarFold，有未读提醒") : "BarFold")
+  }
+  func redrawEntry() {
+    displayedSymbol = nil
+    updateSymbol()
   }
   var entryActionMask: NSEvent.EventTypeMask {
     // Use the same edge for opening and closing so one gesture cannot toggle twice.
@@ -349,8 +409,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       defaults.set(name, forKey: "symbol")
       updateSymbol()
     } catch StatusIcon.ImportError.invisible {
-      message = "这张图片完全透明。请选择有图案的图片，或直接选择“透明图标”。"
-    } catch { message = "无法读取这张图片，请选择其他图片。" }
+      message = L("这张图片完全透明。请选择有图案的图片，或直接选择“透明图标”。")
+    } catch { message = L("无法读取这张图片，请选择其他图片。") }
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
@@ -381,8 +441,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if let localMonitor { NSEvent.removeMonitor(localMonitor) }
     if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
     shortcuts.stop()
+    stopPower()
+    conditionTimer?.invalidate()
+    badgeJob?.cancel()
     if entry != nil { expand() }
     panel?.contentView = nil
+    searchPanel?.contentView = nil
     window?.contentView = nil
     writes.sync {}
   }
@@ -495,7 +559,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     self.b = ordered[1]
     self.entry = ordered[2]
     displayedSymbol = nil
-    for (index, name) in ["A · 始终隐藏区右边界", "B · 收纳区右边界", "BarFold"].enumerated() {
+    for (index, name) in [L("A · 始终隐藏区右边界"), L("B · 收纳区右边界"), "BarFold"].enumerated() {
       let status = ordered[index]
       status.button?.setAccessibilityIdentifier(["BarFold.A", "BarFold.B", "BarFold.Entry"][index])
       status.length = index == 2 ? NSStatusItem.squareLength : 16
@@ -519,7 +583,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         DispatchQueue.main.async {
           guard let self, self.queuedLayout == snapshot else { return }
           self.queuedLayout = nil
-          self.message = "无法保存布局 · " + error.localizedDescription
+          self.message = L("无法保存布局 · ") + error.localizedDescription
         }
       }
     }
@@ -542,6 +606,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if moving { moving = false }
     restoringPin = false
     closeWhenFinished = false
+    moveRequest = nil
     pendingReveal = nil
     stripHover = false
     panel?.dismissStrip(animated: fadeStrip)
@@ -579,6 +644,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   func pause() {
     guard supported, !moving else { return }
     missedEntry = false
+    closeSearch()
     expand()
     stopMembership(clear: true)
     state = state == .paused && supported ? .expanded : .paused
@@ -727,13 +793,15 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if layout != next { layout = next }
       if images != nextImages { images = nextImages }
       save()
-      let summary = "已识别 \(found.count) 个图标 · \(images.count) 个快照"
+      let summary = L("已识别 \(found.count) 个图标 · \(images.count) 个快照")
       if metrics != summary { metrics = summary }
       if settled { announceNewIcons(ids) }
       watchLoginItems(processes, found: found)
       if thenClose {
         finishCollapse()
         if !ordinary && state == .closed { prepareStrip(layout.strip(found)) }
+      } else if moveRequest != nil {
+        startMoves()
       }
     }
   }
@@ -751,15 +819,15 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   // Say once where a new icon went. Otherwise it looks like the app has none.
   func announceNewIcons(_ ids: Set<String>) {
-    guard !screenLocked, !layoutSession else { return }
+    guard !screenLocked, !quiet, !layoutSession else { return }
     let fresh = layout.rules.filter {
       $0.isNew && ids.contains($0.id) && !announced.contains($0.id)
     }
     guard let first = fresh.first else { return }
     announced.formUnion(fresh.map(\.id))
     let subject =
-      fresh.count == 1 ? "“\(first.name)”的新图标" : "“\(first.name)”等 \(fresh.count) 个新图标"
-    presentHint(self)(subject + "在始终隐藏区，可在“菜单栏布局”中调整。")
+      fresh.count == 1 ? L("“\(first.name)”的新图标") : L("“\(first.name)”等 \(fresh.count) 个新图标")
+    presentHint(self)(subject + L("在始终隐藏区，可在“菜单栏布局”中调整。"))
   }
   private func retryLayoutScan(close: Bool, retries: Int, background: Bool, fresh: Bool) {
     guard retries > 0 else {
@@ -768,7 +836,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       foldAfterScan = false
       // Without saved groups a moving marker would trigger one full scan after another.
       foldWhenSettled = close && !layout.rules.isEmpty
-      message = "分隔标记位置不稳定，已保留分组。请检查菜单栏布局后重新识别。"
+      finishMoves()
+      message = L("分隔标记位置不稳定，已保留分组。请检查菜单栏布局后重新识别。")
       return
     }
     rescanSoon(
@@ -847,7 +916,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         }
         let visible = Interaction.entryVisible(f, on: NSScreen.screens.map(\.frame))
         if !items.isEmpty {
-          let summary = "已识别 \(items.count) 个图标 · \(images.count) 个快照"
+          let summary = L("已识别 \(items.count) 个图标 · \(images.count) 个快照")
           if metrics != summary { metrics = summary }
         }
         if visible != false || !NSMenu.menuBarVisible() {
@@ -863,11 +932,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         }
       }
       guard serial == ticket, !screenLocked else { return }
-      setEntryObstructed(true)
+      if heldOpen { abandonHold() } else { setEntryObstructed(true) }
     }
   }
   @objc private func clear() {
     missedEntry = false
+    closeSearch()
     expand()
     expandedBounds = nil
     layoutReady = false
@@ -898,6 +968,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       changedWhileLocked = pending
     }
     screenLocked = true
+    closeSearch()
+    scheduleConditionPoll()
     if moving {
       actionJob?.cancel()
       changedWhileLocked = true
@@ -932,6 +1004,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     foldedBeforeLock = false
     changedWhileLocked = false
     schedulePointerCheck()
+    evaluateAutomation()
+    startBadges()
     if !refresh {
       if state == .floating { refreshStripImages(strip.items) }
       if !pendingApps.isEmpty { refreshMembership() }
@@ -952,6 +1026,22 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     guard !screenLocked, supported, state == .closed || state == .normal || state == .floating,
       NSMenu.menuBarVisible(), entry != nil else { return }
     verifyEntry()
+  }
+  var coveredNotice: String? {
+    guard state == .expanded, let notch = NSScreen.screens.first?.notchRect,
+      let bounds = expandedBounds else { return nil }
+    let covered = Interaction.covered(items, by: notch, bounds: bounds, folded: ordinary)
+    guard let first = covered.first else { return nil }
+    let subject = covered.count == 1
+      ? "“\(layout.title(first))”" : L("“\(layout.title(first))”等 \(covered.count) 个图标")
+    return subject + L("被刘海遮挡，请收起几个常驻图标或减小间隙。")
+  }
+  @objc func appSwitched(_ note: Notification) {
+    let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    guard defaults.bool(forKey: "foldOnSwitch"), app != .current, !menuOpen, !moving,
+      (state == .floating && !persistent) || (state == .normal && !heldOpen && !monitorPopup)
+    else { return }
+    collapse()
   }
   @objc func themeChanged() {
     snapshotJob?.cancel()
@@ -1002,6 +1092,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       changedWhileLocked = true
       return
     }
+    evaluateAutomation()
     guard supported, state != .paused else {
       foldedBeforeSleep = false
       return
@@ -1085,6 +1176,10 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   func appListChanged(_ app: NSRunningApplication, quitting: Bool) {
     guard app != .current else { return }
     entryMoved()
+    if automation.rules.contains(where: { rule in
+      if case .app(let bundle, _) = rule.condition { return bundle == app.bundleIdentifier }
+      return false
+    }) { evaluateAutomation() }
     if quitting {
       AppIcons.clear(app.processIdentifier)
       pendingApps.removeValue(forKey: app.processIdentifier)
@@ -1105,6 +1200,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       }
     }
     guard !screenLocked else { changedWhileLocked = true; return }
+    if !quitting, pendingApps[app.processIdentifier]?.pins.isEmpty == false { suspendHold() }
     if state == .expanded && !moving && !busy && !foldAfterScan
       && page == 1 && window?.isVisible == true
     {
@@ -1151,6 +1247,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if busy { busy = false }
       if entryObstructed {
         foldAfterScan = false
+        moveRequest = nil
         message = positionNote
         return
       }
@@ -1159,8 +1256,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         foldAfterScan = false
         foldWhenSettled = close
         pendingReveal = nil
+        moveRequest = nil
         message =
-          "未检测到分隔标记，" + Self.entryAdvice("请在系统设置 → 菜单栏中允许显示 BarFold。")
+          L("未检测到分隔标记，") + Self.entryAdvice(L("请在系统设置 → 菜单栏中允许显示 BarFold。"))
         return
       }
       if !message.isEmpty { message = "" }
@@ -1242,6 +1340,10 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       updatePermissions(checkLogin: false)
       if aggregationPending { show(2); return }
     }
+    if onEntry && NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+      if state == .expanded { collapse() } else { expand() }
+      return
+    }
     if ordinary && defaults.bool(forKey: "normalLeftMenu") && onEntry {
       openMenu()
       return
@@ -1253,6 +1355,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     dwell.suppress()
     if onEntry && queueRevealDuringScan() { return }
+    dismissHold()
     switch state {
     case .closed: reveal()
     case .paused: show(0)
@@ -1269,7 +1372,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     let menu = NSMenu()
     let tools = NSMenu()
-    func add(_ title: String, _ action: Selector, _ key: String = "", to target: NSMenu? = nil) {
+    func add(_ text: String, _ action: Selector, _ key: String = "", to target: NSMenu? = nil) {
+      // The titles below are also the keys of their translations.
+      var title = localized(text)
+      if action == #selector(updateMenu), let version = updates.available {
+        title = L("有新版本 \(version)…")
+      }
       let row = (target ?? menu).addItem(withTitle: title, action: action, keyEquivalent: key)
       row.target = self
     }
@@ -1279,6 +1387,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if supported {
       let more = menu.addItem(withTitle: "菜单栏管理", action: nil, keyEquivalent: "")
       more.submenu = tools
+      more.title = L("菜单栏管理")
       add("菜单栏布局…", #selector(layoutMenu), to: tools)
       add("刷新图标", #selector(refreshIcons), "r", to: tools)
       add("展开全部", #selector(all), to: tools)
@@ -1289,8 +1398,32 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         add("聚合模式下工具条始终显示", #selector(pinMenu), to: tools)
         tools.items.last?.state = persistent ? .on : .off
       }
+      if let status = automationStatus {
+        tools.addItem(withTitle: status, action: nil, keyEquivalent: "")
+      }
+      if holdWanted && state != .paused {
+        add("按条件保持展开", #selector(holdMenu), to: tools)
+        tools.items.last?.state = heldOpen ? .on : .off
+      }
       tools.addItem(.separator())
       add(state == .paused ? "恢复管理" : "暂停管理", #selector(pauseMenu), to: tools)
+      if !ordinary && !aggregationPending && state != .paused {
+        add("搜索图标…", #selector(searchMenu))
+      }
+      if state != .paused {
+        add("静默模式", #selector(quietMenu))
+        menu.items.last?.state = quiet ? .on : .off
+      }
+      if !automation.profiles.isEmpty && state != .paused {
+        let list = NSMenu()
+        menu.addItem(withTitle: L("切换配置"), action: nil, keyEquivalent: "").submenu = list
+        for profile in automation.profiles {
+          add(profile.name, #selector(profileMenu(_:)), to: list)
+          list.items.last?.title = profile.name
+          list.items.last?.representedObject = profile.id
+          list.items.last?.state = profile.id == automation.active ? .on : .off
+        }
+      }
     }
     menu.addItem(.separator())
     add("问题反馈", #selector(feedback))
@@ -1330,6 +1463,14 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   @objc private func all() { expand() }
   @objc private func pauseMenu() { pause() }
+  // The entry menu is still closing here, and it would take the key window back.
+  @objc private func quietMenu() { DispatchQueue.main.async { self.setQuiet(!self.quiet) } }
+  @objc private func holdMenu() { DispatchQueue.main.async { self.toggleHold() } }
+  @objc private func profileMenu(_ sender: NSMenuItem) {
+    guard let id = sender.representedObject as? UUID else { return }
+    DispatchQueue.main.async { self.applyProfile(id) }
+  }
+  @objc private func searchMenu() { DispatchQueue.main.async { self.toggleSearch() } }
   @objc private func settings() { show(0) }
   @objc private func layoutMenu() { editLayout() }
   @objc private func updateMenu() {

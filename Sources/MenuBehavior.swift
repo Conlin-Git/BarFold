@@ -19,6 +19,7 @@ import UniformTypeIdentifiers
     cache[name] = result
     return result
   }
+  static func reload() { cache.removeValue(forKey: "custom") }
   private static func load(_ name: String) -> NSImage? {
     if name == "transparent" { return NSImage(size: NSSize(width: 16, height: 16)) }
     if name == "custom", let rep = try? thumbnail(from: file),
@@ -42,7 +43,7 @@ import UniformTypeIdentifiers
     let picker = NSOpenPanel()
     picker.allowedContentTypes = [.image]
     picker.allowsMultipleSelection = false
-    picker.prompt = "用作菜单栏图标"
+    picker.prompt = L("用作菜单栏图标")
     guard picker.runModal() == .OK, let url = picker.url else { return false }
     try importIcon(from: url, to: file)
     cache.removeValue(forKey: "custom")
@@ -125,11 +126,11 @@ enum IconSpacing: String, CaseIterable, Identifiable {
   }
   @MainActor func confirm(in window: NSWindow, completion: @escaping () -> Void) {
     let dialog = NSAlert()
-    dialog.messageText = "更改这台 Mac 的菜单栏图标间隙？"
+    dialog.messageText = L("更改这台 Mac 的菜单栏图标间隙？")
     dialog.informativeText =
-      "“" + rawValue + "”将影响当前用户的所有应用。注销后重新登录可使设置生效，BarFold 不会自动重启其他应用。选择默认间隙可还原首次调整前的值。"
-    dialog.addButton(withTitle: "应用更改")
-    dialog.addButton(withTitle: "取消")
+      L("“\(localized(rawValue))”将影响当前用户的所有应用。注销后重新登录可使设置生效，BarFold 不会自动重启其他应用。选择默认间隙可还原首次调整前的值。")
+    dialog.addButton(withTitle: L("应用更改"))
+    dialog.addButton(withTitle: L("取消"))
     dialog.beginSheetModal(for: window) { response in
       if response == .alertFirstButtonReturn && apply(in: window) { completion() }
     }
@@ -144,7 +145,7 @@ enum IconSpacing: String, CaseIterable, Identifiable {
     guard Self.store(values?.map { Optional($0) } ?? restore) else {
       _ = Self.store(old)
       let err = NSAlert()
-      err.messageText = "无法保存菜单栏间隙"
+      err.messageText = L("无法保存菜单栏间隙")
       DispatchQueue.main.async { err.beginSheetModal(for: window) }
       return false
     }
@@ -159,21 +160,26 @@ extension Coordinator {
   }
   var ordinary: Bool { defaults.bool(forKey: "normal") }
   var aggregationPending: Bool { !ordinary && !ax }
-  var persistent: Bool { !ordinary && ax && defaults.bool(forKey: "keepStrip") }
+  var scrollReveal: Bool { defaults.bool(forKey: "scrollReveal") }
+  var persistent: Bool { !quiet && !ordinary && ax && defaults.bool(forKey: "keepStrip") }
   var managementStatus: String {
-    if state == .paused { return "已暂停管理" }
-    if entryObstructed { return "等待入口恢复" }
-    if aggregationPending { return "聚合模式 · 等待授权" }
-    return ordinary ? "普通模式" : "聚合模式"
+    if state == .paused { return L("已暂停管理") }
+    if quiet { return L("静默模式") }
+    if entryObstructed { return L("等待入口恢复") }
+    if aggregationPending { return L("聚合模式 · 等待授权") }
+    return ordinary ? L("普通模式") : L("聚合模式")
   }
   var timeout: TimeInterval { Interaction.delay(defaults.double(forKey: "delay")) }
   func installObservers(hover: Bool) {
     var mask: NSEvent.EventTypeMask = []
     if !screenLocked && !aggregationPending && supported {
       if hover { mask.insert(.mouseMoved) }
-      if state == .normal || state == .floating || pendingReveal != nil
-        || (state == .closed && !ordinary && trigger == .click) {
+      if (state == .normal && !heldOpen) || state == .floating || pendingReveal != nil
+        || (state == .closed && !quiet && !ordinary && trigger == .click) {
         mask.formUnion([.leftMouseDown, .rightMouseDown])
+      }
+      if scrollReveal && ((state == .closed && !quiet) || state == .normal || state == .floating) {
+        mask.insert(.scrollWheel)
       }
     }
     guard monitorMask != mask else { return }
@@ -192,7 +198,46 @@ extension Coordinator {
     }
   }
   private func observePointer(_ event: NSEvent) {
-    if event.type == .mouseMoved { tick() } else { observeClick(event) }
+    switch event.type {
+    case .mouseMoved: tick()
+    case .scrollWheel: observeScroll(event)
+    default: observeClick(event)
+    }
+  }
+  private func observeScroll(_ event: NSEvent) {
+    // Coasting after the fingers left the trackpad is not a new gesture.
+    guard event.momentumPhase.isEmpty, let screen = menuScreen(NSEvent.mouseLocation) else { return }
+    let vertical = abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) ? event.scrollingDeltaY : 0
+    guard let direction = scroll.feed(
+      event.isDirectionInvertedFromDevice ? vertical : -vertical,
+      precise: event.hasPreciseScrollingDeltas,
+      began: !event.phase.isDisjoint(with: [.began, .mayBegin]),
+      now: ProcessInfo.processInfo.systemUptime) else { return }
+    scrolled(direction, at: NSEvent.mouseLocation, on: screen)
+  }
+  // Some menu bar apps react to scrolling themselves. Only the empty part counts.
+  func scrolled(_ direction: ScrollGesture.Direction, at mouse: CGPoint, on screen: NSScreen) {
+    func applies() -> Bool {
+      guard scrollReveal, supported, !menuOpen, !moving, !screenLocked, !aggregationPending,
+        !entryObstructed, NSEvent.pressedMouseButtons == 0 else { return false }
+      return direction == .down
+        ? state == .closed && !quiet : state == .normal || (state == .floating && !persistent)
+    }
+    guard applies() else { return }
+    hoverJob?.cancel()
+    hoverJob = Task {
+      let blank = await blankPoint(mouse, screen: screen)
+      guard !Task.isCancelled else { return }
+      hoverJob = nil
+      guard blank, applies() else { return }
+      if direction == .down {
+        dwell.suppress()
+        reveal(hover: true)
+      } else {
+        dismissHold()
+        collapse()
+      }
+    }
   }
   func menuScreen(_ point: NSPoint) -> NSScreen? {
     NSScreen.screens.first { screen in
@@ -243,7 +288,7 @@ extension Coordinator {
     }
     let down = event.type == .leftMouseDown || event.type == .rightMouseDown
     if down { cancelQueuedEntry() }
-    if state == .normal && down {
+    if state == .normal && down && !heldOpen {
       // A click inside an open panel must not end the watch on that panel.
       if menuScreen(mouse) != nil {
         monitorPopup = true
@@ -265,7 +310,7 @@ extension Coordinator {
       collapse()
       return
     }
-    guard event.type == .leftMouseDown, state == .closed,
+    guard event.type == .leftMouseDown, state == .closed, !quiet,
       !ordinary, trigger == .click,
       !event.modifierFlags.contains(.command), let screen = menuScreen(mouse),
       !(entry.button?.window?.frame.contains(mouse) ?? false)
@@ -286,6 +331,7 @@ extension Coordinator {
     // A selected radio can be pressed again after granting access in Settings.
     updatePermissions(checkLogin: false)
     guard changed else { return }
+    closeSearch()
     updateSymbol()
     syncShortcuts()
     dwell.reset()
@@ -314,7 +360,7 @@ extension Coordinator {
     }
     schedulePointerCheck()
     if enabled && !defaults.bool(forKey: "skipPinHint") {
-      showHint("工具条已锁定，再次点击锁形按钮即可解锁。")
+      showHint(L("工具条已锁定，再次点击锁形按钮即可解锁。"))
       defaults.set(true, forKey: "skipPinHint")
     }
   }

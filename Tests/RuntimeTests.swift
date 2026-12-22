@@ -12,12 +12,17 @@ import SwiftUI
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }
+    if CommandLine.arguments.contains("--features") {
+      try await FeatureTests.run(root)
+      return
+    }
     try iconImport(root)
     await transitions()
     modeAndAccess()
     modeButtons()
     await StripTests.run()
     try await StateTests.run(root)
+    try await FeatureTests.run(root)
     await settings(rounds: CommandLine.arguments.contains("--stress") ? 50 : 4)
     try await updates(root)
   }
@@ -296,7 +301,7 @@ import SwiftUI
         "normal": normal, "autoRehide": !model.ax, "trigger": trigger.rawValue,
       ])
       precondition(model.autoRehide == !model.ax)
-      for page in 0...4 {
+      for page in 0...5 {
         autoreleasepool {
           model.page = page
           let host = NSHostingView(rootView: Preferences(model: model))

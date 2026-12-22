@@ -26,7 +26,7 @@ struct Shortcut: Codable, Equatable {
     kVK_F18: "F18", kVK_F19: "F19", kVK_F20: "F20",
     kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
     kVK_Home: "↖", kVK_End: "↘", kVK_PageUp: "⇞", kVK_PageDown: "⇟",
-    kVK_Tab: "⇥", kVK_Return: "↩", kVK_ANSI_KeypadEnter: "⌅", kVK_Space: "空格",
+    kVK_Tab: "⇥", kVK_Return: "↩", kVK_ANSI_KeypadEnter: "⌅", kVK_Space: L("空格"),
     kVK_Delete: "⌫", kVK_ForwardDelete: "⌦", kVK_Escape: "⎋",
   ]
   static func printable(_ scalar: Unicode.Scalar) -> Bool {
@@ -62,7 +62,7 @@ struct Shortcut: Codable, Equatable {
     label = name + key
   }
   static func keyLabel(_ char: String, code: UInt16) -> String {
-    guard char.unicodeScalars.allSatisfy(printable) else { return "键码 \(code)" }
+    guard char.unicodeScalars.allSatisfy(printable) else { return L("键码 \(code)") }
     let upper = char.uppercased()
     return upper.count == 1 ? upper : char
   }
@@ -84,7 +84,7 @@ struct Shortcut: Codable, Equatable {
   private var callback: ((String) -> Void)?
   private var record: ((Shortcut) -> Void)?
   private var enabled = Set<String>()
-  private let occupiedMessage = "快捷键已被占用，请重新设置。"
+  private let occupiedMessage = L("快捷键已被占用，请重新设置。")
   @Published private(set) var keys = [String: Shortcut]()
   @Published private(set) var recordingID: String?
   @Published var conflict = ""
@@ -110,7 +110,7 @@ struct Shortcut: Codable, Equatable {
         return noErr
       }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handle)
     guard result == noErr else {
-      conflict = "系统未能注册快捷键。"
+      conflict = L("系统未能注册快捷键。")
       return
     }
     if let bytes = UserDefaults.standard.data(forKey: "shortcuts"),
@@ -157,7 +157,7 @@ struct Shortcut: Codable, Equatable {
   func bind(_ id: String, _ combo: Shortcut?, save: Bool = true) {
     if save { conflict = "" }
     if let combo, !combo.canRegister {
-      conflict = "请使用带有 ⌃、⌥ 或 ⌘ 的组合键。"
+      conflict = L("请使用带有 ⌃、⌥ 或 ⌘ 的组合键。")
       return
     }
     if let combo, registered[id] != nil, keys[id]?.code == combo.code,
@@ -170,7 +170,7 @@ struct Shortcut: Codable, Equatable {
         $0.key != id && $0.value.code == combo.code && $0.value.modifiers == combo.modifiers
       })
     {
-      conflict = "这个组合已分配给其他图标或全局快捷键。"
+      conflict = L("这个组合已分配给其他图标或全局快捷键。")
       return
     }
     var next: EventHotKeyRef?
@@ -196,11 +196,28 @@ struct Shortcut: Codable, Equatable {
       ids[sequence] = id
     }
     keys[id] = combo
-    if save {
-      UserDefaults.standard.set(
-        try? JSONEncoder().encode(keys.filter { !$0.key.hasPrefix("session:") }),
-        forKey: "shortcuts")
+    if save { persist() }
+  }
+  private func persist() {
+    UserDefaults.standard.set(
+      try? JSONEncoder().encode(keys.filter { !$0.key.hasPrefix("session:") }),
+      forKey: "shortcuts")
+  }
+  // From a backup. The first of two equal combinations wins, as when recording.
+  func replaceAll(_ entries: [String: Shortcut]) {
+    if let recordingID { endRecording(recordingID) }
+    let targets = enabled
+    enable([])
+    conflict = ""
+    var used = Set<[UInt32]>()
+    keys = [:]
+    for (id, combo) in entries.sorted(by: { $0.key < $1.key })
+    where !id.hasPrefix("session:") && combo.canRegister
+      && used.insert([combo.code, combo.modifiers]).inserted {
+      keys[id] = combo.repaired
     }
+    persist()
+    enable(targets)
   }
   func stop() {
     callback = nil
@@ -223,7 +240,7 @@ struct HotKeyControl: View {
   let id: String
   var body: some View {
     HStack(spacing: 4) {
-      Recorder(hub: hub, id: id, label: hub.keys[id]?.label ?? "录制快捷键").frame(
+      Recorder(hub: hub, id: id, label: hub.keys[id]?.label ?? L("录制快捷键")).frame(
         width: 108, height: 24)
       if hub.keys[id] != nil {
         Button {
@@ -263,7 +280,7 @@ private final class RecordButton: NSButton {
   @objc private func begin() {
     guard !recording, let hub, let window, window.makeFirstResponder(self) else { return }
     recording = true
-    title = "按下组合键…"
+    title = L("按下组合键…")
     NotificationCenter.default.addObserver(
       self, selector: #selector(resignedKey(_:)), name: NSWindow.didResignKeyNotification,
       object: window)
@@ -305,7 +322,7 @@ private final class RecordButton: NSButton {
       window?.makeFirstResponder(nil)
     default:
       guard let combo = Shortcut(event) else {
-        title = "请加修饰键"
+        title = L("请加修饰键")
         return
       }
       commit(combo)
@@ -314,7 +331,7 @@ private final class RecordButton: NSButton {
   private func commit(_ combo: Shortcut?) {
     guard recording else { return }
     hub?.bind(key, combo)
-    normal = hub?.keys[key]?.label ?? "录制快捷键"
+    normal = hub?.keys[key]?.label ?? L("录制快捷键")
     cancelRecording()
     window?.makeFirstResponder(nil)
   }
@@ -324,16 +341,30 @@ extension Coordinator {
   func syncShortcuts() {
     var targets = Set<String>()
     if supported && state != .paused && !entryObstructed && !aggregationPending {
-      targets.insert("global")
+      targets.formUnion(["global", "quiet"])
+      targets.formUnion(automation.profiles.map(\.shortcutID))
       if !ordinary {
+        targets.insert("search")
         targets.formUnion(items.filter { $0.unique && !$0.isSystemIndicator }.map(\.id))
       }
     }
     shortcuts.enable(targets)
   }
   func useShortcut(_ id: String) {
+    if id == "search" {
+      toggleSearch()
+      return
+    }
+    if id == "quiet" {
+      setQuiet(!quiet)
+      return
+    }
     guard supported, state != .paused, !moving, !menuOpen, !entryObstructed,
       !aggregationPending else {
+      return
+    }
+    if let profile = automation.profiles.first(where: { $0.shortcutID == id }) {
+      applyProfile(profile.id)
       return
     }
     if id == "global", queueRevealDuringScan(shortcut: true) { return }
@@ -341,8 +372,10 @@ extension Coordinator {
     if id == "global" {
       if state == .closed {
         reveal()
+        if state == .floating { strip.numbered = true }
         if state == .normal { visibleUntil = Date().addingTimeInterval(4) }
       } else {
+        dismissHold()
         collapse(force: true)
       }
       return

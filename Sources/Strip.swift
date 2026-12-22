@@ -57,10 +57,34 @@ private extension Discovery {
   @Published var items = [Item]()
   @Published var focused = -1
   @Published var images = [String: NSImage]()
+  @Published var folders = [IconFolder]()
+  @Published var open: UUID?
+  // The widest row that fits the display. Set when the panel is placed.
+  @Published var limit: CGFloat = 1200
+  // What the strip shows. The items stay a flat list for everything else.
+  var cells: [StripCell] { StripCell.make(items, folders: folders, open: open) }
+  func rows(gap: CGFloat, columns: Int) -> [Range<Int>] {
+    Geometry.rows(cells.map { $0.width(gap: gap) }, columns: columns, limit: limit)
+  }
+  // Unread badges by icon.
+  @Published var badges = [String: String]()
+  // Shown when the strip was opened from the keyboard.
+  @Published var numbered = false
 
   func moveFocus(_ direction: Int) {
-    guard !items.isEmpty else { focused = -1; return }
-    focused = min(items.count - 1, max(0, focused + direction))
+    let count = cells.count
+    guard count > 0 else { focused = -1; return }
+    focused = min(count - 1, max(0, focused + direction))
+  }
+  func moveRow(_ direction: Int, gap: CGFloat, columns: Int) {
+    let rows = rows(gap: gap, columns: columns)
+    guard let row = rows.firstIndex(where: { $0.contains(focused) }) else {
+      moveFocus(1)
+      return
+    }
+    guard rows.indices.contains(row + direction) else { return }
+    let next = rows[row + direction]
+    focused = min(next.upperBound - 1, next.lowerBound + focused - rows[row].lowerBound)
   }
 }
 
@@ -128,12 +152,23 @@ final class StripPanel: NSPanel {
     switch event.keyCode {
     case 123: app.strip.moveFocus(-1)
     case 124: app.strip.moveFocus(1)
+    case 125: app.strip.moveRow(1, gap: app.stripGap, columns: app.stripColumns)
+    case 126: app.strip.moveRow(-1, gap: app.stripGap, columns: app.stripColumns)
     case 36, 76:
-      if app.strip.items.indices.contains(app.strip.focused) {
-        app.activate(app.strip.items[app.strip.focused])
+      let cells = app.strip.cells
+      if cells.indices.contains(app.strip.focused) { app.press(cells[app.strip.focused]) }
+    case 53:
+      if app.strip.open != nil { app.openFolder(nil) } else { app.collapse() }
+    default:
+      // The first nine icons also answer to their number, with ⌥ for the right button.
+      let cells = app.strip.cells
+      if let digit = event.charactersIgnoringModifiers.flatMap(Int.init),
+        event.modifierFlags.isDisjoint(with: [.command, .control]), cells.indices.contains(digit - 1)
+      {
+        app.press(cells[digit - 1], secondary: event.modifierFlags.contains(.option))
+      } else {
+        super.keyDown(with: event)
       }
-    case 53: app.collapse()
-    default: super.keyDown(with: event)
     }
   }
 }
@@ -162,6 +197,7 @@ extension Coordinator {
     } else {
       // The preview button only dismisses this presentation. The lock is a
       // user preference and applies again the next time the strip opens.
+      dismissHold()
       collapse(force: persistent && state == .floating)
     }
   }
@@ -200,6 +236,7 @@ extension Coordinator {
   }
   func prepareStrip(_ hidden: [Item]) {
     if strip.items != hidden { strip.items = hidden }
+    if strip.folders != layout.folders ?? [] { strip.folders = layout.folders ?? [] }
     if strip.focused != -1 { strip.focused = -1 }
     guard panel == nil else { return }
     let p = StripPanel(
@@ -207,7 +244,7 @@ extension Coordinator {
       backing: .buffered, defer: false)
     panel = p
     p.owner = self
-    p.setAccessibilityLabel("BarFold 工具条")
+    p.setAccessibilityLabel(L("BarFold 工具条"))
     p.level = .statusBar
     p.isOpaque = false
     p.backgroundColor = .clear
@@ -220,21 +257,29 @@ extension Coordinator {
     host.sizingOptions = []
     p.contentView = host
   }
-  func fitStrip() {
+  var stripGap: CGFloat { defaults.double(forKey: "gap") }
+  var stripColumns: Int { max(0, defaults.integer(forKey: "stripColumns")) }
+  func fitStrip(keepLeft: Bool = false) {
     guard let point = lastStripAnchor,
       let screen = menuScreen(point) ?? NSScreen.screens.first(where: { $0.frame.contains(point) })
         ?? NSScreen.main
     else { return }
-    let gap = defaults.double(forKey: "gap")
-    let width = strip.items.reduce(Geometry.stripControls) {
-      $0 + Geometry.cellWidth($1.frame.width, gap: gap)
-    }
-    let rect = Geometry.anchor(
+    let limit = max(200, screen.frame.width - Geometry.stripControls)
+    if strip.limit != limit { strip.limit = limit }
+    let widths = strip.cells.map { $0.width(gap: stripGap) }
+    let rows = strip.rows(gap: stripGap, columns: stripColumns)
+    let width = (rows.map { widths[$0].reduce(0, +) }.max() ?? 0) + Geometry.stripControls
+    var rect = Geometry.anchor(
       screen: screen.frame, pointer: point,
-      height: Geometry.stripHeight, width: strip.items.isEmpty ? 208 : width,
+      height: Geometry.stripHeight * CGFloat(max(1, rows.count)),
+      width: strip.items.isEmpty ? 208 : width,
       top: max(
         screen.safeAreaInsets.top, NSStatusBar.system.thickness,
         screen.frame.maxY - screen.visibleFrame.maxY))
+    // An opening folder must not move away from the pointer.
+    if keepLeft, let old = panel?.frame.minX {
+      rect.origin.x = max(screen.frame.minX, min(old, screen.frame.maxX - rect.width))
+    }
     if panel?.frame != rect { panel?.setFrame(rect, display: true) }
   }
 
@@ -386,7 +431,7 @@ extension Coordinator {
   func refreshVisibleStrip() {
     guard state == .floating else { return }
     let folded = layout.strip(items)
-    guard folded != strip.items else { return }
+    guard folded != strip.items || strip.folders != layout.folders ?? [] else { return }
     prepareStrip(folded)
     fitStrip()
     refreshStripImages(folded)
@@ -403,7 +448,7 @@ extension Coordinator {
       let verified = await discovery.stillMatches(item)
       guard !Task.isCancelled, ticket == serial else { return }
       guard verified else {
-        message = "无法确认\(item.name)的位置，请先刷新图标。"
+        message = L("无法确认\(item.name)的位置，请先刷新图标。")
         return
       }
       let result = await Snapshots.collect(
@@ -415,7 +460,7 @@ extension Coordinator {
       guard !Task.isCancelled, ticket == serial, items.contains(item),
         CGPreflightScreenCaptureAccess() else { return }
       guard unchanged, let image = result[item.id] else {
-        message = "未能更新\(item.name)图标，已保留上次快照。"
+        message = L("未能更新\(item.name)图标，已保留上次快照。")
         return
       }
       images[item.id] = NSImage(
@@ -423,7 +468,7 @@ extension Coordinator {
         size: NSSize(
           width: CGFloat(image.width) / scale,
           height: CGFloat(image.height) / scale))
-      metrics = "已更新 \(item.name) · \(images.count) 个快照"
+      metrics = L("已更新 \(item.name) · \(images.count) 个快照")
     }
   }
   func snapshotScales(_ items: [Item], fallback: CGFloat) -> [String: CGFloat] {
@@ -531,7 +576,7 @@ extension Coordinator {
     state = .interacting
     message = ""
     guard item.unique else {
-      manual("未能唯一确认“\(item.name)”的位置，请点击原图标。")
+      manual(L("未能唯一确认“\(item.name)”的位置，请点击原图标。"))
       return
     }
     let ticket = serial
@@ -553,7 +598,7 @@ extension Coordinator {
           self?.collapse()
           return
         }
-        self?.manual("未能唯一确认“\(item.name)”的位置，请点击原图标。")
+        self?.manual(L("未能唯一确认“\(item.name)”的位置，请点击原图标。"))
         return
       }
       // This is an AX action on a resolved element, never a coordinate click.
@@ -593,13 +638,13 @@ extension Coordinator {
       guard self?.serial == ticket, !Task.isCancelled else { return }
       switch result {
       case .unavailable:
-        self?.manual("“\(item.name)”不提供此菜单动作，请直接点击原图标。")
+        self?.manual(L("“\(item.name)”不提供此菜单动作，请直接点击原图标。"))
         return
       case .changed:
-        self?.manual("“\(item.name)”位置已变化，请刷新图标。")
+        self?.manual(L("“\(item.name)”位置已变化，请刷新图标。"))
         return
       case .failed(let code):
-        self?.manual("“\(item.name)”未响应菜单操作（\(code)），请点击原图标。")
+        self?.manual(L("“\(item.name)”未响应菜单操作（\(code)），请点击原图标。"))
         return
       case .accepted, .pending: break
       }
@@ -626,10 +671,10 @@ extension Coordinator {
         switch phase {
         case .waiting: break
         case .open:
-          let status = "\(item.name) 菜单已打开"
+          let status = L("\(item.name) 菜单已打开")
           if menuFeedback != status { menuFeedback = status }
         case .countdown:
-          let status = "菜单已关闭，\(Int(timeout)) 秒后收起"
+          let status = L("菜单已关闭，\(Int(timeout)) 秒后收起")
           if menuFeedback != status { menuFeedback = status }
         case .done:
           let idle = await menuInteractionIdle()
@@ -644,7 +689,7 @@ extension Coordinator {
         // Some menu extras open a document, or directly toggle a setting. They
         // never get a selected state. Give them the same grace period without
         // interrupting a visible popup or repeating the original press.
-        self?.menuFeedback = "未检测到菜单，\(Int(delay)) 秒后收起"
+        self?.menuFeedback = L("未检测到菜单，\(Int(delay)) 秒后收起")
         var quietSince = ProcessInfo.processInfo.systemUptime
         openSince = nil
         while !Task.isCancelled && self?.serial == ticket {
@@ -690,7 +735,7 @@ extension Coordinator {
     guard !screenLocked, serial == ticket, !Task.isCancelled, state == .interacting,
       !aggregationPending else { return false }
     guard autoRehide else {
-      menuFeedback = "点击入口可收起图标"
+      menuFeedback = L("点击入口可收起图标")
       entry?.button?.toolTip = menuFeedback
       return false
     }
@@ -705,13 +750,14 @@ extension Coordinator {
   func schedulePointerCheck() {
     schedulePositionCheck()
     guard let timer else { return }
-    let hover = state == .closed && Interaction.hoverTime(normal: ordinary, trigger: trigger) != nil
+    let hover = state == .closed && !quiet && Interaction.hoverTime(normal: ordinary, trigger: trigger) != nil
     installObservers(hover: hover)
     if !hover { hoverJob?.cancel(); hoverJob = nil }
     if hover && menuScreen(NSEvent.mouseLocation) == nil { dwell.reset() }
     let watch =
       !screenLocked && supported && !aggregationPending
-      && (state == .normal || (state == .floating && dismissStripOnExit && !persistent))
+      && ((state == .normal && !heldOpen)
+        || (state == .floating && dismissStripOnExit && !persistent))
     timer.tolerance = 0.008
     timer.fireDate = watch ? Date(timeIntervalSinceNow: Interaction.pointerPoll) : .distantFuture
   }
@@ -759,7 +805,7 @@ extension Coordinator {
       }
       return
     }
-    if state == .floating && (persistent || !dismissStripOnExit) { return }
+    if heldOpen || (state == .floating && (persistent || !dismissStripOnExit)) { return }
     let stripFrame = visibleStripFrame
     if let limit = visibleUntil,
       Date() < limit && screen == nil && stripFrame?.contains(mouse) != true

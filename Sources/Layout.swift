@@ -1,11 +1,17 @@
 import CoreGraphics
 import Foundation
 
+// Chinese is the source language. Every key is the Chinese text itself, so a
+// missing translation still reads as a sentence.
+func L(_ key: String.LocalizationValue) -> String { String(localized: key) }
+func localized(_ text: String) -> String { NSLocalizedString(text, comment: "") }
+
 enum Zone: String, Codable, CaseIterable, Identifiable, Sendable {
   case pinned = "常驻"
   case folded = "收纳"
   case hidden = "始终隐藏"
   var id: Self { self }
+  var title: String { localized(rawValue) }
 }
 
 struct Item: Identifiable, Sendable, Equatable {
@@ -36,17 +42,17 @@ struct Item: Identifiable, Sendable, Equatable {
 
   // The index in AXExtrasMenuBar changes as Control Center modules appear and disappear.
   static func displayName(bundle: String, identifier: String, fallback: String) -> String {
-    if bundle == "com.apple.TextInputMenuAgent" { return "输入法" }
-    if bundle == "com.apple.Spotlight" { return "聚焦" }
+    if bundle == "com.apple.TextInputMenuAgent" { return L("输入法") }
+    if bundle == "com.apple.Spotlight" { return L("聚焦") }
     guard bundle == "com.apple.controlcenter" || bundle == "com.apple.systemuiserver" else {
       return fallback
     }
     let names = [
-      "wifi": "Wi-Fi", "battery": "电池", "clock": "日期与时间", "controlcenter": "控制中心",
-      "audiovideo": "音视频控制", "siri": "Siri", "bluetooth": "蓝牙", "sound": "声音",
-      "display": "显示器", "focusmode": "专注模式", "screenmirroring": "屏幕镜像",
-      "nowplaying": "正在播放", "airdrop": "隔空投送", "timemachine": "时间机器",
-      "spotlight": "聚焦", "user": "快速用户切换", "vpn": "VPN", "accessibility": "辅助功能",
+      "wifi": "Wi-Fi", "battery": L("电池"), "clock": L("日期与时间"), "controlcenter": L("控制中心"),
+      "audiovideo": L("音视频控制"), "siri": "Siri", "bluetooth": L("蓝牙"), "sound": L("声音"),
+      "display": L("显示器"), "focusmode": L("专注模式"), "screenmirroring": L("屏幕镜像"),
+      "nowplaying": L("正在播放"), "airdrop": L("隔空投送"), "timemachine": L("时间机器"),
+      "spotlight": L("聚焦"), "user": L("快速用户切换"), "vpn": "VPN", "accessibility": "辅助功能",
     ]
     return names[identifier.lowercased().components(separatedBy: ".").last ?? ""] ?? fallback
   }
@@ -96,7 +102,10 @@ struct Rule: Identifiable, Codable, Equatable, Sendable {
   // The system adds new icons on the far left, inside the always-hidden zone.
   // Offer such an icon in the strip until the user has seen it in the layout.
   var isNew = false
-  enum CodingKeys: String, CodingKey { case id, name, zone }
+  // The user's own name for the icon. Earlier versions ignore this key.
+  var alias: String?
+  var title: String { alias ?? name }
+  enum CodingKeys: String, CodingKey { case id, name, zone, alias }
   var physicalZone: Zone { displacedTo ?? zone }
   var inStrip: Bool { zone == .folded || displacedTo != nil || isNew }
 
@@ -119,9 +128,22 @@ extension Item {
   }
 }
 
+// Icons shown as one in the strip. Nothing changes in the menu bar itself.
+struct IconFolder: Codable, Identifiable, Equatable, Sendable {
+  var id = UUID()
+  var name: String
+  var members: [String]
+  static func clean(_ name: String) -> String {
+    let text = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    return text.isEmpty ? L("文件夹") : String(text.prefix(24))
+  }
+}
+
 struct Layout: Codable, Equatable, Sendable {
   var schema = 1
   var rules: [Rule] = []
+  // Absent in files from earlier versions, which also ignore it.
+  var folders: [IconFolder]?
   func pinIDs(for bundle: String) -> Set<String> {
     guard !bundle.hasPrefix("com.apple.") else { return [] }
     return Set(rules.filter { $0.zone == .pinned && $0.id.hasPrefix(bundle + "#") }.map(\.id))
@@ -180,6 +202,11 @@ struct Layout: Codable, Equatable, Sendable {
     }
     rules = visible + rules.filter { indexed[$0.id] != nil }
   }
+  mutating func rename(_ id: String, to text: String) {
+    guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
+    let name = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+    rules[index].alias = name.isEmpty || name == rules[index].name ? nil : name
+  }
   func ordered(_ items: [Item], in zone: Zone) -> [Item] {
     let live = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     return rules.compactMap { $0.zone == zone ? live[$0.id] : nil }
@@ -194,6 +221,13 @@ struct Layout: Codable, Equatable, Sendable {
   var persisted: Self {
     var saved = self
     saved.rules.removeAll { $0.id.hasPrefix("session:") }
+    if let kept = saved.folders?.map({ folder in
+      var folder = folder
+      folder.members.removeAll { $0.hasPrefix("session:") }
+      return folder
+    }).filter({ !$0.members.isEmpty }) {
+      saved.folders = kept.isEmpty ? nil : kept
+    }
     for index in saved.rules.indices {
       saved.rules[index].displacedTo = nil
       saved.rules[index].isNew = false
@@ -212,10 +246,12 @@ struct Layout: Codable, Equatable, Sendable {
   }
   static func decode(_ data: Data) throws -> Self {
     let value = try JSONDecoder().decode(Self.self, from: data)
-    guard value.schema == 1, Set(value.rules.map(\.id)).count == value.rules.count else {
-      throw CocoaError(.fileReadCorruptFile)
-    }
+    guard value.isSound else { throw CocoaError(.fileReadCorruptFile) }
     return value
+  }
+  var isSound: Bool {
+    schema == 1 && Set(rules.map(\.id)).count == rules.count
+      && Set((folders ?? []).map(\.id)).count == (folders ?? []).count
   }
   static func load(_ url: URL) throws -> Self {
     do { return try decode(Data(contentsOf: url)) } catch {

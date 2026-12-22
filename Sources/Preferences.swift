@@ -121,25 +121,26 @@ struct Preferences: View {
   @State private var extras = false
   private let pages: [(id: Int, title: String, tile: SettingsTile)] = [
     (
-      0, "通用设置",
+      0, L("通用设置"),
       SettingsTile(
         symbol: "gearshape", top: SettingsStyle.color(0x26c7ff),
         bottom: SettingsStyle.color(0x007cff), size: 19)
     ),
     (
-      1, "菜单栏布局",
+      1, L("菜单栏布局"),
       SettingsTile(
         symbol: "macwindow", top: SettingsStyle.color(0xffca13),
         bottom: SettingsStyle.color(0xff423d), size: 19)
     ),
+    (5, L("配置与自动化"), SettingsTile(symbol: "wand.and.stars", top: .orange, bottom: .red)),
     (
-      4, "学习教程",
+      4, L("学习教程"),
       SettingsTile(
         symbol: "film.fill", top: Color(red: 1, green: 0.72, blue: 0.83),
         bottom: Color(red: 0.92, green: 0.36, blue: 0.81))
     ),
-    (2, "权限", SettingsTile(symbol: "checkmark.shield.fill", top: .mint, bottom: .green)),
-    (3, "软件更新", SettingsTile(symbol: "arrow.triangle.2.circlepath", top: .indigo, bottom: .purple)),
+    (2, L("权限"), SettingsTile(symbol: "checkmark.shield.fill", top: .mint, bottom: .green)),
+    (3, L("软件更新"), SettingsTile(symbol: "arrow.triangle.2.circlepath", top: .indigo, bottom: .purple)),
   ]
   var body: some View {
     ZStack {
@@ -159,7 +160,7 @@ struct Preferences: View {
                 let open =
                   model.state == .floating || model.state == .normal || model.state == .interacting
                 let expanded = model.state == .expanded
-                toolbarButton(open ? "隐藏" : "显示", symbol: open ? "eye.slash" : "eye") {
+                toolbarButton(open ? "隐藏" : L("显示"), symbol: open ? "eye.slash" : "eye") {
                   model.performToolbarAction(.preview)
                 }
                 .onGeometryChange(for: CGRect.self) {
@@ -170,7 +171,7 @@ struct Preferences: View {
                 .onDisappear { model.previewButtonFrame = .zero }
                 .disabled(model.busy || model.moving)
                 toolbarButton(
-                  expanded ? "收起图标" : "展开全部",
+                  expanded ? L("收起图标") : L("展开全部"),
                   symbol: expanded ? "arrow.right.to.line" : "arrow.left.to.line"
                 ) {
                   model.performToolbarAction(.toggleAll)
@@ -270,6 +271,7 @@ struct Preferences: View {
         }.padding(.top, 55)
       }
     case 4: LearningPage(model: model).padding(.top, 55)
+    case 5: AutomationPage(model: model).padding(.top, 55)
     default:
       VStack(alignment: .leading, spacing: 15) {
         if let page = pages.first(where: { $0.id == model.page }) {
@@ -302,9 +304,13 @@ private struct ExtraOptions: View {
   @AppStorage("showItemNames") private var showItemNames = true
   @AppStorage("keepStrip") private var keep = false
   @AppStorage("autoRehide") private var autoRehide = true
+  @AppStorage("scrollReveal") private var scrollReveal = false
+  @AppStorage("foldOnSwitch") private var foldOnSwitch = false
+  @AppStorage("unreadBadges") private var unreadBadges = true
   @AppStorage("gap") private var gap = 4.0
+  @AppStorage("stripColumns") private var columns = 0
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: 13) {
       Text("更多设置").font(.headline)
       Toggle("布局中显示应用名称", isOn: $showItemNames)
       Toggle("普通模式左键点击图标显示菜单", isOn: $leftMenu)
@@ -314,23 +320,46 @@ private struct ExtraOptions: View {
       Toggle("操作图标后自动收起", isOn: $autoRehide)
         .disabled(model.ordinary)
         .help("关闭后，操作完图标请点击菜单栏中的 BarFold 入口手动收起。")
+      Toggle("在菜单栏空白处滚动展开", isOn: $scrollReveal)
+        .onValueChange(of: scrollReveal) { _ in model.schedulePointerCheck() }
+        .help("在菜单栏空白处向下滚动展开图标，向上滚动收起。")
+      Toggle("切换到其他应用时收起", isOn: $foldOnSwitch)
+      Toggle("收起的应用有未读时提醒", isOn: $unreadBadges)
+        .onValueChange(of: unreadBadges) { on in if on { model.startBadges() } else { model.stopBadges() } }
+        .help("读取程序坞图标上的角标，在入口显示红点，在工具条上显示数字。只对出现在程序坞中的应用有效。")
       Picker("浮条图标间距", selection: $gap) {
         Text("紧凑").tag(0.0)
         Text("标准").tag(4.0)
         Text("宽松").tag(10.0)
       }.pickerStyle(.segmented).disabled(model.ordinary)
+      Picker("工具条每行图标", selection: $columns) {
+        Text("不换行").tag(0)
+        ForEach([4, 6, 8, 10, 12], id: \.self) { Text(String($0)).tag($0) }
+      }.disabled(model.ordinary)
       Divider()
       HStack {
         Text("显示或隐藏图标")
         Spacer()
         HotKeyControl(hub: model.shortcuts, id: "global")
       }
+      HStack {
+        Text("搜索图标")
+        Spacer()
+        HotKeyControl(hub: model.shortcuts, id: "search")
+      }.disabled(model.ordinary).help("输入名称、拼音或首字母，直接打开图标的菜单。仅适用于聚合模式。")
+      HStack {
+        Text("静默模式")
+        Spacer()
+        HotKeyControl(hub: model.shortcuts, id: "quiet")
+      }.help("演示或共享屏幕时收起全部图标，悬停、滚动和自动化都不会展开。")
       ShortcutNotice(hub: model.shortcuts)
       if model.page == 1 {
         HStack {
           Button("全部隐藏") { model.hideAll() }.disabled(model.hideCandidates.isEmpty)
           Button("重置顺序") {
+            let before = model.layout
             model.layout.resetOrder(model.items)
+            model.recordRows(L("重置顺序"), before: before)
             model.save()
           }
           .disabled(
@@ -399,7 +428,7 @@ private struct SettingsRadios: NSViewRepresentable {
     view.select = select
     for (i, title) in titles.enumerated() {
       let button = NSButton(
-        radioButtonWithTitle: title, target: view, action: #selector(Group.pick))
+        radioButtonWithTitle: localized(title), target: view, action: #selector(Group.pick))
       button.font = .systemFont(ofSize: 13, weight: .medium)
       button.tag = i
       button.isEnabled = enabled
@@ -434,7 +463,7 @@ private struct GeneralSettings: View {
   var body: some View {
     VStack(spacing: 0) {
       SettingsTitle(
-        label: "通用设置", tile: SettingsTile(symbol: "rocket", top: .pink, bottom: .red, size: 22)
+        label: L("通用设置"), tile: SettingsTile(symbol: "rocket", top: .pink, bottom: .red, size: 22)
       )
       .padding(.leading, 2).padding(.bottom, 15)
       ZStack(alignment: .topLeading) {
@@ -459,7 +488,7 @@ private struct GeneralSettings: View {
         spacingMenu.offset(x: 185, y: 154)
       }
       SettingsTitle(
-        label: "聚合模式专用功能",
+        label: L("聚合模式专用功能"),
         tile: SettingsTile(symbol: "square.grid.2x2.fill", top: .mint, bottom: .blue, size: 21)
       )
       .padding(.top, 37.5).padding(.bottom, 13.5)
@@ -503,10 +532,10 @@ private struct GeneralSettings: View {
       width: 600, height: height)
   }
   private func caption(_ label: String, y: CGFloat) -> some View {
-    Text(label + "：").frame(width: 183, height: 20, alignment: .trailing).offset(y: y - 10)
+    Text(L("\(localized(label))：")).frame(width: 183, height: 20, alignment: .trailing).offset(y: y - 10)
   }
   private func hint(_ text: String, x: CGFloat = 207, y: CGFloat) -> some View {
-    Text(text).font(.system(size: 10)).foregroundStyle(.primary.opacity(0.8))
+    Text(localized(text)).font(.system(size: 10)).foregroundStyle(.primary.opacity(0.8))
       .offset(x: x, y: y - 6).allowsHitTesting(false)
   }
   private var spacingMenu: some View {
@@ -516,10 +545,10 @@ private struct GeneralSettings: View {
           guard option != model.spacing, let window = model.window else { return }
           option.confirm(in: window) {
             model.spacing = option
-            model.message = "请注销后重新登录，使间隙更改完全生效。"
+            model.message = L("请注销后重新登录，使间隙更改完全生效。")
           }
         } label: {
-          Label(option.rawValue, systemImage: option == model.spacing ? "checkmark" : "macwindow")
+          Label(localized(option.rawValue), systemImage: option == model.spacing ? "checkmark" : "macwindow")
         }
       }
     } label: {
@@ -528,18 +557,18 @@ private struct GeneralSettings: View {
           Image(systemName: "macwindow")
           Image(systemName: "photo.fill")
         }
-        Text(model.spacing.rawValue)
+        Text(localized(model.spacing.rawValue))
       }.settingsMenuLabel()
     }.menuStyle(.borderlessButton).menuIndicator(.hidden)
-      .accessibilityLabel("菜单栏图标间隙").accessibilityValue(model.spacing.rawValue)
+      .accessibilityLabel("菜单栏图标间隙").accessibilityValue(localized(model.spacing.rawValue))
       .disabled(!model.supported)
   }
   private static let iconNames = [
-    "macwindow": "窗口", "ellipsis": "省略号", "circle.fill": "圆点",
-    "capsule.lefthalf.filled": "胶囊", "cube": "方块", "leaf.fill": "叶子",
-    "flame.fill": "火焰", "heart.fill": "爱心", "chevron.down": "向下箭头",
-    "rectangle.compress.vertical": "折叠", "square.stack.3d.up": "叠放",
-    "transparent": "透明图标", "custom": "自定义图标",
+    "macwindow": L("窗口"), "ellipsis": L("省略号"), "circle.fill": L("圆点"),
+    "capsule.lefthalf.filled": L("胶囊"), "cube": L("方块"), "leaf.fill": L("叶子"),
+    "flame.fill": L("火焰"), "heart.fill": L("爱心"), "chevron.down": L("向下箭头"),
+    "rectangle.compress.vertical": L("折叠"), "square.stack.3d.up": L("叠放"),
+    "transparent": L("透明图标"), "custom": L("自定义图标"),
   ]
   private var iconMenu: some View {
     Menu {

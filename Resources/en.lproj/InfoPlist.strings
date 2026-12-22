@@ -1,0 +1,2 @@
+NSAccessibilityUsageDescription = "Reads menu bar icons, opens their menus, moves them, and returns displaced pinned icons while you are idle.";
+NSScreenCaptureUsageDescription = "Takes snapshots of menu bar icons for the strip. They are never saved to disk.";

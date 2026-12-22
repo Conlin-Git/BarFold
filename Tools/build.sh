@@ -16,7 +16,7 @@ out="$PWD/${out//VERSION/$version}"
 mkdir -p "$out" Build/cache
 stage=$(mktemp -d "$PWD/Build/stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-shasum -a 256 "$plist" Sources/*.swift Tools/{Icon.swift,build.sh,bootstrap.sh} scripts/release.conf > "$stage/build-inputs.sha256"
+shasum -a 256 "$plist" Sources/*.swift Resources/*.lproj/*.strings Tools/{Icon.swift,build.sh,bootstrap.sh} scripts/release.conf > "$stage/build-inputs.sha256"
 staged_app="$stage/$name.app"
 c="$staged_app/Contents"
 mkdir -p "$c"/{Frameworks,Resources,MacOS}
@@ -28,6 +28,7 @@ if [[ ! -f Build/BarFold.icns || Tools/Icon.swift -nt Build/BarFold.icns ]]; the
     iconutil -c icns -o Build/BarFold.icns Build/BarFold.iconset
 fi
 cp Build/BarFold.icns "$c/Resources/"
+for strings in Resources/*.lproj; do ditto "$strings" "$c/Resources/${strings##*/}"; done
 sources=("$PWD"/Sources/*.swift)
 (cd "$stage" && xcrun swiftc -swift-version 6 -O -wmo -num-threads 3 -g -target arm64-apple-macos13.0 -module-name BarFold -module-cache-path "$OLDPWD/Build/cache" -F "$vendor" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks "${sources[@]}" -o BarFold)
 [[ -d "$stage/BarFold.dSYM" ]] || dsymutil "$stage/BarFold" -o "$stage/BarFold.dSYM"

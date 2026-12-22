@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 extension Coordinator {
   var hideCandidates: [String] {
@@ -9,14 +10,15 @@ extension Coordinator {
     let ids = hideCandidates
     guard let first = ids.first, let item = items.first(where: { $0.id == first }) else { return }
     let alert = NSAlert()
-    alert.messageText = "隐藏全部可移动的常驻图标？"
-    alert.informativeText = "将依次移动 \(ids.count) 个图标到隐藏区。请暂时不要移动鼠标。遇到无法确认的图标会立即停止，已完成的移动会保留。"
+    alert.messageText = L("隐藏全部可移动的常驻图标？")
+    alert.informativeText = L("将依次移动 \(ids.count) 个图标到隐藏区。请暂时不要移动鼠标。遇到无法确认的图标会立即停止，已完成的移动会保留。")
     alert.addButton(withTitle: "全部隐藏")
-    alert.addButton(withTitle: "取消")
+    alert.addButton(withTitle: L("取消"))
     guard let window else { return }
     alert.beginSheetModal(for: window) { [weak self] response in
       guard let self, response == .alertFirstButtonReturn, ids == hideCandidates else { return }
-      place(item, in: .folded, remaining: Array(ids.dropFirst()))
+      let steps = ids.dropFirst().map { MoveStep(id: $0, from: .pinned, zone: .folded) }
+      place(item, in: .folded, remaining: steps, batch: L("全部隐藏"))
     }
   }
 
@@ -24,7 +26,7 @@ extension Coordinator {
     guard let markers = actualBounds(), source.movable, target.movable,
       markers.zone(source.frame.midX) == markers.zone(target.frame.midX)
     else {
-      message = "请在同一分组的可移动图标之间拖动。跨组请使用隐藏选项。"
+      message = L("请在同一分组的可移动图标之间拖动。跨组请使用隐藏选项。")
       return
     }
     place(source, in: markers.zone(source.frame.midX), relativeTo: target)
@@ -33,7 +35,7 @@ extension Coordinator {
   // Only a newly launched, unambiguous third-party extra can enqueue a
   // restore. Loading a file, refreshing or waking never replays a drag.
   private var canRestore: Bool {
-    supported && ax && !screenLocked && !entryObstructed && !layoutSession
+    supported && ax && !quiet && !screenLocked && !entryObstructed && !layoutSession
       && !busy && !moving && !menuOpen && !stripHover && !defaults.bool(forKey: "pending")
       && (state == .closed || (state == .floating && persistent))
   }
@@ -136,14 +138,15 @@ extension Coordinator {
   }
 
   func place(
-    _ item: Item, in zone: Zone, remaining: [String] = [], relativeTo neighbor: Item? = nil,
-    automatic: Bool = false
+    _ item: Item, in zone: Zone, remaining: [MoveStep] = [], relativeTo neighbor: Item? = nil,
+    automatic: Bool = false, batch: String? = nil, chained: Bool = false,
+    undoing: LayoutUndo? = nil
   ) {
     guard supported, ax, item.movable, !moving, !busy, state == .expanded, !entryObstructed, !screenLocked,
       let main = NSScreen.screens.first
     else { return }
     guard let markers = actualBounds() else {
-      message = "无法确认分隔位置，请按住 ⌘ 拖动图标后刷新。"
+      message = L("无法确认分隔位置，请按住 ⌘ 拖动图标后刷新。")
       return
     }
     if neighbor == nil && markers.zone(item.frame.midX) == zone {
@@ -159,7 +162,8 @@ extension Coordinator {
       item.frame.maxX < main.frame.width,
       item.frame.minY >= 0, item.frame.minY < main.safeAreaInsets.top + 32
     else {
-      message = "图标不在主屏可操作范围内，请按住 ⌘ 手动拖动。"
+      trace.notice("move rejected: off the main bar")
+      message = L("图标不在主屏可操作范围内，请按住 ⌘ 手动拖动。")
       return
     }
     let mark: CGRect
@@ -176,11 +180,12 @@ extension Coordinator {
           ? neighbor.frame.maxX - 1 : neighbor.frame.minX + 1, y: neighbor.frame.midY)
     }
     if let notch = main.notchRect, notch.intersects(item.frame) || notch.contains(to) {
-      message = "图标或目标位置被刘海遮挡，请调整图标顺序或间隙。"
+      trace.notice("move rejected: notch, icon=\(notch.intersects(item.frame))")
+      message = L("图标或目标位置被刘海遮挡，请调整图标顺序或间隙。")
       return
     }
     guard to.x > 1, to.x < main.frame.width, abs(from.y - to.y) < 8 else {
-      message = "目标超出范围，请手动分组。"
+      message = L("目标超出范围，请手动分组。")
       return
     }
     // An in-flight background layout refresh must not overwrite a manual move.
@@ -189,15 +194,21 @@ extension Coordinator {
     snapshotJob?.cancel()
     serial += 1
     let token = serial
+    let origin = LayoutUndo.Move(item, in: items, bounds: markers)
     moving = true
-    if !automatic { message = "正在核对位置，请暂时不要移动鼠标。" }
+    if !automatic { message = L("正在核对位置，请暂时不要移动鼠标。") }
     let initial = NSEvent.mouseLocation
     actionJob = Task {
+      var confirmed = false
       defer {
+        // Keep an undo that did not go through, so it can be tried again.
+        if let undoing, !confirmed { undoStack.append(undoing) }
         if token == serial {
           moving = false
           if automatic {
             finishPinRestore()
+          } else if moveRequest != nil {
+            finishMoves()
           } else if closeWhenFinished {
             closeWhenFinished = false
             collapse()
@@ -211,7 +222,8 @@ extension Coordinator {
       guard token == serial, !Task.isCancelled else { return }
       if let neighbor {
         guard latest.contains(neighbor), await discovery.hitTest(neighbor) else {
-          if token == serial { message = "目标位置已改变，请刷新后重试。" }
+          trace.notice("move cancelled: neighbour changed")
+          if token == serial { message = L("目标位置已改变，请刷新后重试。") }
           return
         }
       }
@@ -227,7 +239,11 @@ extension Coordinator {
         hypot(NSEvent.mouseLocation.x - initial.x, NSEvent.mouseLocation.y - initial.y) <= 10,
         let source = CGEventSource(stateID: .combinedSessionState)
       else {
-        if token == serial { message = "位置或输入已变化，已取消分组。" }
+        let live = latest.contains(item), steady = actualBounds().map(markers.matches) == true
+        let pointer = hypot(NSEvent.mouseLocation.x - initial.x, NSEvent.mouseLocation.y - initial.y)
+        let keys = NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).rawValue
+        trace.notice("move cancelled: icon=\(live) markers=\(steady) pointer=\(Int(pointer)) buttons=\(NSEvent.pressedMouseButtons) keys=\(keys) current=\(token == self.serial)")
+        if token == serial { message = L("位置或输入已变化，已取消分组。") }
         return
       }
       func event(_ type: CGEventType, _ point: CGPoint) -> CGEvent? {
@@ -276,6 +292,11 @@ extension Coordinator {
         step.post(tap: tap)
         expected = step.location
       }
+      // The drag leaves ⌘ set for the whole session until the next real event. The
+      // next step and other apps would take it for a key that is still held.
+      let release = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Command), keyDown: false)
+      release?.flags = []
+      release?.post(tap: tap)
       if automatic, let original {
         try? await Task.sleep(for: .milliseconds(20))
         if at(to) { CGWarpMouseCursorPosition(original) }
@@ -293,7 +314,8 @@ extension Coordinator {
         let after = actualBounds(), startBounds.matches(after),
         result.contains(where: { $0.id == item.id && $0.pid == item.pid && $0.unique })
       else {
-        message = "无法核对移动后的排列，请刷新图标。"
+        trace.notice("move unverified")
+        message = L("无法核对移动后的排列，请刷新图标。")
         return
       }
       if automatic {
@@ -308,20 +330,34 @@ extension Coordinator {
       if !images.keys.allSatisfy(reusable.contains) {
         images = images.filter { reusable.contains($0.key) }
       }
+      trace.notice("move ended: success=\(success)")
       expandedBounds = after
       layout.register(result, bounds: after, previous: items, moved: success ? item.id : nil)
       items = result
-      metrics = "已识别 \(items.count) 个图标 · \(images.count) 个快照"
+      metrics = L("已识别 \(items.count) 个图标 · \(images.count) 个快照")
       save()
       message =
         success
-        ? (neighbor == nil ? "分组已更新" : "菜单栏顺序已更新")
-        : "没有确认移动成功，请按住 ⌘ 手动拖动后刷新。"
-      if success, let next = remaining.first, hideCandidates.contains(next),
-        let target = result.first(where: { $0.id == next })
+        ? (neighbor == nil ? L("分组已更新") : L("菜单栏顺序已更新"))
+        : L("没有确认移动成功，请按住 ⌘ 手动拖动后刷新。")
+      confirmed = success
+      if success && undoing == nil {
+        recordMove(origin, to: zone, batch: batch, chained: chained)
+      }
+      if success && moveRequest != nil && undoing == nil {
+        moving = false
+        moveRequest?.moved += 1
+        startMoves()
+      } else if success, let undoing, case .moves(let moves) = undoing.change {
+        moving = false
+        undoMoves(Array(moves.dropFirst()), of: undoing)
+      } else if success, let next = remaining.first,
+        let target = result.first(where: { $0.id == next.id }), target.movable, target.unique,
+        after.zone(target.frame.midX) == next.from
       {
         moving = false
-        place(target, in: zone, remaining: Array(remaining.dropFirst()))
+        place(
+          target, in: next.zone, remaining: Array(remaining.dropFirst()), batch: batch, chained: true)
       }
     }
   }
