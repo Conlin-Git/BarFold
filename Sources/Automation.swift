@@ -103,7 +103,8 @@ extension Coordinator {
   func evaluateAutomation() {
     automationJob?.cancel()
     scheduleConditionPoll()
-    guard !automation.rules.isEmpty || holdWanted || quietWanted else { return }
+    judging = !automation.rules.isEmpty || holdWanted || quietWanted
+    guard judging else { return }
     automationJob = Task { [weak self] in
       guard let delay = self?.automationDelay else { return }
       try? await Task.sleep(for: delay)
@@ -123,6 +124,7 @@ extension Coordinator {
         holdWanted = result.hold != nil
         holdDismissed = false
       }
+      judging = false
       if holdWanted { openHeld() } else if heldOpen { collapse() }
       // A switch that is due while presenting is offered afterwards.
       guard !quiet else { return }
@@ -132,7 +134,9 @@ extension Coordinator {
   }
   // Keep the folded section in the menu bar itself. No icon is dragged for this.
   func openHeld() {
-    guard holdWanted, !quiet, !holdDismissed, !heldOpen, holdResumeAt == nil, supported, expandedBounds != nil,
+    // Unplugging a display folds the bar first. Opening it on the old answer
+    // would only make it flash, and the judgement opens it when it still holds.
+    guard holdWanted, !judging, !quiet, !holdDismissed, !heldOpen, holdResumeAt == nil, supported, expandedBounds != nil,
       state == .closed || (state == .floating && persistent), !moving, !busy, !menuOpen,
       !layoutSession, !screenLocked, !entryObstructed, !aggregationPending else { return }
     cancelJobs()

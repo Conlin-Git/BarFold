@@ -332,7 +332,9 @@ extension Coordinator {
       }
       trace.notice("move ended: success=\(success)")
       expandedBounds = after
-      layout.register(result, bounds: after, previous: items, moved: success ? item.id : nil)
+      layout.register(
+        result, bounds: after, previous: items, moved: success ? item.id : nil,
+        keepFolded: !ordinary)
       items = result
       metrics = L("已识别 \(items.count) 个图标 · \(images.count) 个快照")
       save()

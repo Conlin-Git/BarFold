@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 @MainActor private final class Box<Value> {
   var value: Value
@@ -39,6 +40,7 @@ import AppKit
     timeAndSensors()
     try await outOfReach(root, screen)
     await meetings(screen)
+    try await unplugging(root, screen)
     folders()
     try await folderStrip(root, screen)
     try await backups(screen)
@@ -1039,6 +1041,90 @@ import AppKit
     model.expand()
     UserDefaults.standard.removeObject(forKey: "automationSeen")
     print("PASS · 使用麦克风时自动静默，短暂静音不退出，说明触发原因，仅在需要时轮询")
+  }
+
+  private static func unplugging(_ root: URL, _ screen: NSScreen) async throws {
+    let base: [String: Any] = ["normal": false, "keepStrip": false, "autoRehide": true, "pending": true]
+    use(base)
+    defer {
+      use(["normal": false, "keepStrip": false, "autoRehide": true])
+      UserDefaults.standard.removeObject(forKey: "automationSeen")
+    }
+    let app = try await Fixture(root)
+    defer { app.quit() }
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.folded = [app.pid]
+    bar.arrange()
+    let now = Box(ConditionContext(external: true))
+    model.context = { _ in now.value }
+    model.presentHint = { _ in { _ in } }
+    model.automationDelay = .milliseconds(10)
+    model.rescanSoon(close: true)
+    let ready = await wait { model.state == .closed && !model.items.isEmpty }
+    precondition(ready && model.layout.rules.map(\.zone) == [.folded])
+    model.updateAutomation { $0.rules = [.init(condition: .external, action: .keepOpen)] }
+    let held = await wait { model.heldOpen }
+    precondition(held)
+
+    // Judging the conditions takes longer than folding the bar again.
+    model.automationDelay = .milliseconds(1500)
+    var seen = [Coordinator.State]()
+    let watch = model.$state.dropFirst().sink { seen.append($0) }
+    now.value.external = false
+    bar.folded = []
+    bar.hidden = [app.pid]
+    bar.arrange()
+    model.screenChanged()
+    await model.automationJob?.value
+    let folded = await wait { model.state == .closed && !model.foldAfterScan }
+    precondition(folded && !seen.contains(.normal) && !model.holdWanted, "拔掉后不应闪开：\(seen)")
+    watch.cancel()
+    // The icon ended up behind the left marker. Its group is still the user's choice.
+    let rule = model.layout.rules[0]
+    precondition(rule.zone == .folded && rule.displacedTo == .hidden && rule.inStrip)
+    precondition(model.layout.strip(model.items).map(\.pid) == [app.pid], "工具条应保留这个图标")
+    model.refreshIcons()
+    let again = await wait { model.state == .closed && !model.foldAfterScan }
+    precondition(again && model.layout.rules[0].zone == .folded, "重复识别同一位置不应改变分组")
+    FakeAX.pressed = []
+    model.reveal()
+    model.activate(model.strip.items[0])
+    let pressed = await wait { FakeAX.pressed == [app.pid] }
+    precondition(pressed && model.message.isEmpty, "移位的收纳图标应能从工具条打开")
+    model.expand()
+    model.state = .closed
+
+    // Plugging in opens the bar once the condition is confirmed.
+    model.automationDelay = .milliseconds(10)
+    now.value.external = true
+    bar.hidden = []
+    bar.folded = [app.pid]
+    bar.arrange()
+    model.screenChanged()
+    let back = await wait { model.heldOpen }
+    precondition(back && model.layout.rules[0].displacedTo == nil && model.layout.rules[0].zone == .folded)
+    model.updateAutomation { $0 = Automation() }
+    let released = await wait { model.state == .closed }
+    precondition(released && !model.judging)
+
+    // A move by hand in the same bar still counts, and so does one in inline mode.
+    bar.folded = []
+    bar.hidden = [app.pid]
+    bar.arrange()
+    model.refreshIcons()
+    let moved = await wait { model.state == .closed && model.layout.rules[0].zone == .hidden }
+    precondition(moved, "手动移动后应以新分组为准")
+    model.expand()
+    var inline = Layout()
+    inline.rules = [Rule(id: "org.example.a#single", name: "a", zone: .folded)]
+    let item = Item(
+      id: "org.example.a#single", name: "a", pid: 1, bundle: "org.example.a",
+      frame: CGRect(x: 10, y: 0, width: 24, height: 24), stable: true, movable: true, unique: true)
+    let marks = lay(["x", "|A", "|B", "|E"]).bounds
+    inline.register([item], bounds: marks, previous: [])
+    precondition(inline.rules[0].zone == .hidden, "普通模式没有工具条，应显示实际分组")
+    print("PASS · 拔掉显示器不闪开，移位的收纳图标保留分组和入口，手动移动仍然生效")
   }
 
   private static func folders() {

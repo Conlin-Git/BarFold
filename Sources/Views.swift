@@ -461,7 +461,7 @@ struct LayoutTable: View {
         .contextMenu {
           if let item {
             if rule.displacedTo != nil {
-              Button("恢复常驻位置") { model.place(item, in: .pinned) }
+              Button(rule.zone == .pinned ? "恢复常驻位置" : "恢复收纳位置") { model.place(item, in: rule.zone) }
                 .disabled(model.moving || model.busy || model.state != .expanded)
             }
             let targets = model.selection.contains(rule.id) ? model.selection : [rule.id]

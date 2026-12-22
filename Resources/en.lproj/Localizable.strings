@@ -177,6 +177,7 @@
 "恢复…" = "Restore…";
 "恢复备份" = "Restore backup";
 "恢复常驻位置" = "Return to Pinned";
+"恢复收纳位置" = "Return to Folded";
 "恢复管理" = "Resume";
 "所选目录缺少 appcast.xml" = "The folder has no appcast.xml";
 "手动分组可用" = "Manual grouping is available";

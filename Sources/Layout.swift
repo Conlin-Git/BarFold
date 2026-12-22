@@ -109,10 +109,16 @@ struct Rule: Identifiable, Codable, Equatable, Sendable {
   var physicalZone: Zone { displacedTo ?? zone }
   var inStrip: Bool { zone == .folded || displacedTo != nil || isNew }
 
-  mutating func observe(_ item: Item, in physical: Zone, preservePin: Bool) {
+  // A crowded bar can push a folded icon past the left marker while displays come
+  // and go. In strip mode it keeps its group, so the strip still offers it.
+  mutating func observe(
+    _ item: Item, in physical: Zone, preservePin: Bool, keepFolded: Bool = false
+  ) {
     name = item.name
     if physical != .hidden { isNew = false }
-    if preservePin && zone == .pinned && physical != .pinned && item.canRestorePin {
+    let displaced = zone == .pinned && physical != .pinned
+      || keepFolded && zone == .folded && physical == .hidden
+    if preservePin && displaced && item.canRestorePin {
       displacedTo = physical
     } else {
       zone = physical
@@ -165,7 +171,8 @@ struct Layout: Codable, Equatable, Sendable {
     })
   }
   mutating func register(
-    _ items: [Item], bounds: Boundaries, previous: [Item]? = nil, moved: String? = nil
+    _ items: [Item], bounds: Boundaries, previous: [Item]? = nil, moved: String? = nil,
+    keepFolded: Bool = false
   ) {
     let live = Set(items.map(\.id))
     let sameOwner = Self.reusableIcons(previous: previous ?? [], current: items)
@@ -179,7 +186,7 @@ struct Layout: Codable, Equatable, Sendable {
         // instance or a second observation of the same drift is not.
         let preserve = previous != nil && moved != item.id
           && (!sameOwner.contains(item.id) || rules[i].displacedTo == physical)
-        rules[i].observe(item, in: physical, preservePin: preserve)
+        rules[i].observe(item, in: physical, preservePin: preserve, keepFolded: keepFolded)
       } else {
         indices[item.id] = rules.count
         var rule = Rule(id: item.id, name: item.name, zone: physical)

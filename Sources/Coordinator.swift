@@ -92,6 +92,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var quietWanted = false
   var holdWanted = false, holdDismissed = false, heldOpen = false
   var holdResumeAt: TimeInterval?
+  // The conditions changed and are about to be judged again.
+  var judging = false
   var moveRequest: MoveRequest?
   var promptPanel: NSPanel?
   var queuedCommand: Command?
@@ -784,7 +786,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       expandedBounds = settled ? markers : now
       var next = layout
       if settled {
-        next.register(found, bounds: markers, previous: items + lastSeen)
+        next.register(
+          found, bounds: markers, previous: items + lastSeen, keepFolded: !ordinary)
         lastSeen = []
         pinsRemembered = true
         lookedAt = ProcessInfo.processInfo.systemUptime
