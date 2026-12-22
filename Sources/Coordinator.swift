@@ -33,15 +33,25 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         startBadges()
         if holdWanted { DispatchQueue.main.async { [weak self] in self?.openHeld() } }
         if let command = queuedCommand {
+          // The bar can fail to fold. A link must not take effect much later.
+          let waited = ProcessInfo.processInfo.systemUptime - queuedAt
           queuedCommand = nil
-          DispatchQueue.main.async { [weak self] in self?.run(command) }
+          if waited < 60 { DispatchQueue.main.async { [weak self] in self?.run(command) } }
         }
       } else if state != .floating {
         stopMembership()
+        if heldOpen { refreshMembership() }
       }
       if state != .floating {
         if strip.numbered { strip.numbered = false }
         if strip.open != nil { strip.open = nil }
+      }
+      // Nothing acts on a condition while paused. Judge them again afterwards.
+      if state == .paused {
+        scheduleConditionPoll()
+      } else if oldValue == .paused {
+        resumedFromPause = true
+        evaluateAutomation()
       }
     }
   }
@@ -81,10 +91,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published var activeRules = Set<UUID>()
   @Published var holdReason: Condition?
   @Published var quietReason: Condition?
-  var conditionTimer: Timer?
+  var conditionTimer: Timer?, pollJob: Task<Void, Never>?
+  var readMicrophone: @Sendable () async -> Bool = MediaUse.sampleMicrophone
   var cameraSeen: TimeInterval?, microphoneSeen: TimeInterval?
   var mediaGrace: TimeInterval = 8
   var automationJob: Task<Void, Never>?, holdJob: Task<Void, Never>?
+  var proposeJob: Task<Void, Never>?
   var automationDelay = Duration.seconds(1)
   var powerSource: CFRunLoopSource?
   // A condition asks for the folded section to stay in the menu bar.
@@ -93,10 +105,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var holdWanted = false, holdDismissed = false, heldOpen = false
   var holdResumeAt: TimeInterval?
   // The conditions changed and are about to be judged again.
-  var judging = false
+  var judging = false, resumedFromPause = false
   var moveRequest: MoveRequest?
   var promptPanel: NSPanel?
-  var queuedCommand: Command?
+  var queuedCommand: Command? { didSet { queuedAt = ProcessInfo.processInfo.systemUptime } }
+  var queuedAt: TimeInterval = 0
+  var launchCommands = [Command]()
   var badgeJob: Task<Void, Never>?
   var badgeDelay = Duration.seconds(8)
   var readBadges: @Sendable ([String]) async -> [String: String] = Badges.read
@@ -141,6 +155,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   private var checkedLoginItems = false
   // Icons seen in this run whose rows were cleared since.
   var lastSeen = [Item](), pinsRemembered = false
+  // Icons behind the fold in ordinary mode. They serve the unread badges only.
+  var foldedItems = [Item](), foldedStale = true, foldedAt: TimeInterval?
   // Snapshots from before an appearance change.
   var staleImages = Set<String>(), outdatedTint = false
   var renewJob: Task<Void, Never>?
@@ -170,6 +186,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   private(set) var screenLocked = false
   private var foldedBeforeLock = false
   private(set) var changedWhileLocked = false
+  // Apps came or went. That alone is no reason to unfold the bar after unlock.
+  private var appsChangedWhileLocked = false
   var unlockDelay = Duration.milliseconds(800)
   private(set) var unlockJob: Task<Void, Never>?
   private(set) var foldAfterScan = false
@@ -330,6 +348,10 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       shortcuts.start { [weak self] id in self?.useShortcut(id) }
       syncShortcuts()
     }
+    // After this method, so that the first scan is under way.
+    if !launchCommands.isEmpty {
+      DispatchQueue.main.async { [weak self] in self?.runLaunchCommands() }
+    }
     timer = Timer.scheduledTimer(withTimeInterval: Interaction.pointerPoll, repeats: true) {
       [weak self] _ in
       MainActor.assumeIsolated { self?.tick() }
@@ -442,6 +464,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     positionTimer?.invalidate()
     if let localMonitor { NSEvent.removeMonitor(localMonitor) }
     if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+    // expand() looks at all of these again. Removing a monitor twice crashes, and
+    // without the timer nothing is installed or scheduled any more.
+    localMonitor = nil
+    globalMonitor = nil
+    monitorMask = []
+    timer = nil
     shortcuts.stop()
     stopPower()
     conditionTimer?.invalidate()
@@ -791,6 +819,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         lastSeen = []
         pinsRemembered = true
         lookedAt = ProcessInfo.processInfo.systemUptime
+        foldedItems = []
+        foldedStale = false
       }
       if items != found { items = found }
       if layout != next { layout = next }
@@ -941,6 +971,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @objc private func clear() {
     missedEntry = false
     closeSearch()
+    dropMoves()
     expand()
     expandedBounds = nil
     layoutReady = false
@@ -949,10 +980,13 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     lastSeen = items + lastSeen.filter { !ids.contains($0.id) }
     items = []
     strip.items = []
+    foldedItems = []
+    foldedStale = true
+    foldedAt = nil
   }
   @objc func suspend(_ note: Notification? = nil) {
     foldedBeforeSleep = foldedBeforeSleep || resumeAfterGrant || foldAfterScan || foldWhenSettled
-      || restoringPin || (state != .expanded && state != .paused)
+      || restoringPin || foldsAfterMoves || (state != .expanded && state != .paused)
     trace.notice("suspend \(note?.name.rawValue ?? "-", privacy: .public) locked=\(self.screenLocked) fold=\(self.foldedBeforeSleep)")
     if screenLocked {
       changedWhileLocked = true
@@ -967,8 +1001,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     unlockJob = nil
     if !screenLocked {
       foldedBeforeLock = foldedBeforeSleep || resumeAfterGrant || foldAfterScan || foldWhenSettled
-        || (state != .expanded && state != .paused)
+        || foldsAfterMoves || (state != .expanded && state != .paused)
       changedWhileLocked = pending
+      appsChangedWhileLocked = false
     }
     screenLocked = true
     closeSearch()
@@ -1003,9 +1038,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     screenLocked = false
     let fold = foldedBeforeLock || foldedBeforeSleep
     let refresh = changedWhileLocked || (fold && state == .expanded)
+    let changedApps = appsChangedWhileLocked
     trace.notice("unlock state=\(String(describing: self.state), privacy: .public) fold=\(fold) changed=\(self.changedWhileLocked)")
     foldedBeforeLock = false
     changedWhileLocked = false
+    appsChangedWhileLocked = false
     schedulePointerCheck()
     evaluateAutomation()
     startBadges()
@@ -1014,12 +1051,18 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if !pendingApps.isEmpty { refreshMembership() }
       schedulePinRestore()
     }
-    guard refresh, supported, state != .paused else { return }
+    guard refresh || changedApps, supported, state != .paused else { return }
     // The menu bar slides back in after unlock. Measure it once it settles.
     unlockJob = Task {
       try? await Task.sleep(for: unlockDelay)
       guard !Task.isCancelled, !screenLocked else { return }
       unlockJob = nil
+      guard refresh else {
+        // An app with a pin started behind a section that is kept open.
+        if pendingApps.values.contains(where: { !$0.pins.isEmpty }) { suspendHold() }
+        entryMoved()
+        return
+      }
       foldedBeforeSleep = foldedBeforeSleep || fold
       screenChanged()
     }
@@ -1110,6 +1153,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     // The first callback expands the markers temporarily to measure them.
     let closed =
       foldedBeforeSleep || resumeAfterGrant || foldAfterScan || foldWhenSettled || restoringPin
+      || foldsAfterMoves
       || state == .closed || state == .floating || state == .normal || state == .interacting
     foldedBeforeSleep = false
     clear()
@@ -1187,6 +1231,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       AppIcons.clear(app.processIdentifier)
       pendingApps.removeValue(forKey: app.processIdentifier)
       pendingPins = pendingPins.filter { $0.value.pid != app.processIdentifier }
+      foldedItems.removeAll { $0.pid == app.processIdentifier }
       if items.contains(where: { $0.pid == app.processIdentifier }) {
         items.removeAll { $0.pid == app.processIdentifier }
         let ids = Set(items.map(\.id))
@@ -1196,20 +1241,26 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         syncShortcuts()
       }
     } else if state != .paused, ax, let process = ProcessInfoItem.process(app) {
+      foldedStale = true
       // A transient first observation must not authorize a future drag.
       let pins = layout.pinIDs(for: process.bundle)
       if !ordinary || !pins.isEmpty || layout.isUnknown(process.bundle) {
         pendingApps[process.pid] = PendingApp(process: process, pins: pins)
       }
     }
-    guard !screenLocked else { changedWhileLocked = true; return }
+    // Some process starts or quits with every lock. The new apps noted above are
+    // looked for after unlock, and only an unfolded bar is read again as a whole.
+    guard !screenLocked else {
+      if state == .expanded { changedWhileLocked = true } else { appsChangedWhileLocked = true }
+      return
+    }
     if !quitting, pendingApps[app.processIdentifier]?.pins.isEmpty == false { suspendHold() }
     if state == .expanded && !moving && !busy && !foldAfterScan
       && page == 1 && window?.isVisible == true
     {
       rescanSoon(background: layoutReady && !items.isEmpty)
     } else if !quitting, pendingApps[app.processIdentifier] != nil,
-      state == .closed || state == .floating {
+      state == .closed || state == .floating || heldOpen {
       refreshMembership()
     }
   }
@@ -1257,9 +1308,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       guard bounds() != nil else {
         trace.notice("scan found no markers, close=\(close)")
         foldAfterScan = false
-        foldWhenSettled = close
+        foldWhenSettled = close || foldsAfterMoves
         pendingReveal = nil
-        moveRequest = nil
+        dropMoves()
         message =
           L("未检测到分隔标记，") + Self.entryAdvice(L("请在系统设置 → 菜单栏中允许显示 BarFold。"))
         return

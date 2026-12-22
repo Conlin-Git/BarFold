@@ -119,6 +119,11 @@ enum MediaUse {
         && flag(device, kAudioDevicePropertyDeviceIsRunningSomewhere)
     }
   }
+  static func sampleMicrophone() async -> Bool {
+    await withCheckedContinuation { done in
+      DispatchQueue.global(qos: .utility).async { done.resume(returning: microphone()) }
+    }
+  }
   static func camera() -> Bool {
     var address = CMIOObjectPropertyAddress(
       mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),

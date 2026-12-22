@@ -106,6 +106,7 @@ extension Coordinator {
       message = L("无法保存当前设置，已取消恢复：") + error.localizedDescription
       return
     }
+    let locked = persistent
     backup.settings.write(to: defaults)
     defaults.set(backup.extras.showItemNames, forKey: "showItemNames")
     defaults.set(backup.extras.foldOnSwitch, forKey: "foldOnSwitch")
@@ -128,6 +129,7 @@ extension Coordinator {
     syncShortcuts()
     refreshVisibleStrip()
     schedulePointerCheck()
+    if persistent && !locked && state == .closed { reveal(hover: true) }
     if watchesBadges { startBadges() } else { stopBadges() }
     message = L("已恢复备份。")
     let zones = backup.layout.zones

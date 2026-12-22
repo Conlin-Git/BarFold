@@ -66,27 +66,63 @@ for path in sorted((root / 'Sources').glob('*.swift')):
         elif han.search(value) and value not in ignored:
             missing.add(f'{path.name}：{value}')
 # 系统控件的字面量会自动翻译，其余位置必须经过 L 或 localized。
-wrapped = re.compile(
-    r'(?:\bL|localized|Text|Button|Toggle|Label|Picker|TextField|Menu|DisclosureGroup|Slider'
-    r'|ContentUnavailableView|instruction|help|accessibilityLabel|SettingsRadios)\(')
-# 菜单标题、设置页标题和说明在各自的函数内翻译，枚举原文通过 title 翻译。
-inside = re.compile(r'\s*(?:case \w+ = |add\(|caption\(|hint\(|private static let readings)')
+wrapped = {
+    'L', 'localized', 'Text', 'Button', 'Toggle', 'Label', 'Picker', 'TextField', 'Menu',
+    'DisclosureGroup', 'Slider', 'ContentUnavailableView', 'instruction', 'help',
+    'accessibilityLabel', 'SettingsRadios',
+    # 这些函数在内部翻译标题和说明。
+    'add', 'caption', 'hint'}
+# 枚举原文通过 title 翻译，读音对照不显示。
+inside = re.compile(r'\s*(?:case \w+ = |private static let readings)')
+
+
+def unwrapped(text):
+    """返回含中文、但最内层调用不会翻译的字面量所在行号。"""
+    found = []
+    calls = []
+    i = 0
+
+    def skip(i):
+        """跳过字符串，插值中的字面量按各自的调用检查。"""
+        start, i = i, i + 1
+        while text[i] != '"':
+            if text[i] == '\\' and text[i + 1] == '(':
+                calls.append(None)
+                depth, i = len(calls), i + 2
+                while len(calls) >= depth:
+                    i = step(i)
+            else:
+                i += 2 if text[i] == '\\' else 1
+        value = re.sub(r'\\\(.*?\)', '', text[start:i + 1])
+        if han.search(value) and not (calls and calls[-1] in wrapped):
+            found.append(text.count('\n', 0, start) + 1)
+        return i + 1
+
+    def step(i):
+        if text.startswith('//', i):
+            end = text.find('\n', i)
+            return len(text) if end < 0 else end
+        if text[i] == '"':
+            return skip(i)
+        if text[i] == '(':
+            calls.append(re.search(r'\w*$', text[max(0, i - 40):i]).group())
+        elif text[i] == ')' and calls:
+            calls.pop()
+        return i + 1
+
+    while i < len(text):
+        i = step(i)
+    return found
+
+
 plain = []
 for path in sorted((root / 'Sources').glob('*.swift')):
-    lines = path.read_text().splitlines()
-    for number, line in enumerate(lines):
-        code = re.sub(r'//.*', '', line)
-        if not han.search(code) or inside.match(code) or 'withTitle: "菜单栏管理"' in code:
-            continue
-        # 参数可能写在调用的下一行。
-        context = ' '.join(part.strip() for part in lines[max(0, number - 2):number])
-        first = re.search(r'"[^"]*[\u4e00-\u9fff]', code)
-        if not wrapped.search(code[:first.start()]) and not (
-                code.lstrip()[0] in '"?:' or 'screen ?' in code or 'autoRehide ?' in code
-                or 'always ?' in code) or (
-                code.lstrip()[0] in '"?:' and not wrapped.search(context + code[:first.start()])
-                and 'hint(' not in context):
-            plain.append(f'{path.name}:{number + 1}')
+    text = path.read_text()
+    lines = text.splitlines()
+    for number in unwrapped(text):
+        line = lines[number - 1]
+        if not inside.match(line) and 'withTitle: "菜单栏管理"' not in line:
+            plain.append(f'{path.name}:{number}')
 problems = [f'未接入翻译 {item}' for item in plain]
 problems += [f'缺少英文翻译 {item}' for item in sorted(missing)]
 problems += [f'未使用的翻译 {keys[key]}' for key in sorted(set(keys) - used)]

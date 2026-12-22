@@ -8,18 +8,24 @@ extension Coordinator {
   }
   func hideAll() {
     let ids = hideCandidates
-    guard let first = ids.first, let item = items.first(where: { $0.id == first }) else { return }
+    guard !ids.isEmpty else { return }
     let alert = NSAlert()
     alert.messageText = L("隐藏全部可移动的常驻图标？")
-    alert.informativeText = L("将依次移动 \(ids.count) 个图标到隐藏区。请暂时不要移动鼠标。遇到无法确认的图标会立即停止，已完成的移动会保留。")
-    alert.addButton(withTitle: "全部隐藏")
+    alert.informativeText = L("将依次移动 \(ids.count) 个图标到隐藏区。请暂时不要移动鼠标。被刘海遮挡或不在主屏上的图标会跳过。移动被打断或无法确认时会停止，已完成的移动会保留。")
+    alert.addButton(withTitle: L("全部隐藏"))
     alert.addButton(withTitle: L("取消"))
     guard let window else { return }
     alert.beginSheetModal(for: window) { [weak self] response in
       guard let self, response == .alertFirstButtonReturn, ids == hideCandidates else { return }
-      let steps = ids.dropFirst().map { MoveStep(id: $0, from: .pinned, zone: .folded) }
-      place(item, in: .folded, remaining: steps, batch: L("全部隐藏"))
+      hideIcons(ids)
     }
+  }
+  // One icon behind the notch must not stop the others.
+  func hideIcons(_ ids: [String]) {
+    let zones = Dictionary(uniqueKeysWithValues: ids.map { ($0, Zone.folded) })
+    requestMoves(MoveRequest(title: L("全部隐藏"), zones: zones) { [weak self] left in
+      if left.unreachable > 0 { self?.message = Self.remaining(left) }
+    })
   }
 
   func reorderMenu(_ source: Item, onto target: Item) {
@@ -50,7 +56,7 @@ extension Coordinator {
   }
   private func ownsPin(_ item: Item) -> Bool {
     item.canRestorePin && items.contains { $0.id == item.id && $0.pid == item.pid && $0.bundle == item.bundle }
-      && layout.rules.contains { $0.id == item.id && $0.displacedTo != nil }
+      && layout.rules.contains { $0.id == item.id && $0.zone == .pinned && $0.displacedTo != nil }
       && NSRunningApplication.runningApplications(withBundleIdentifier: item.bundle)
         .filter { !$0.isTerminated }.map(\.processIdentifier) == [item.pid]
   }
@@ -137,8 +143,15 @@ extension Coordinator {
     if !screenLocked, state == .expanded, !entryObstructed, ax { closeMarkers() }
   }
 
+  // An icon to the right got wider or narrower since the last scan. Read the page once
+  // more. Nothing is dragged until the user repeats the action.
+  private func rescanMoved() {
+    presentHint(self)(L("图标位置已变化，正在重新识别，请稍后再试一次。"))
+    rescanSoon(fresh: true)
+  }
+
   func place(
-    _ item: Item, in zone: Zone, remaining: [MoveStep] = [], relativeTo neighbor: Item? = nil,
+    _ item: Item, in zone: Zone, relativeTo neighbor: Item? = nil,
     automatic: Bool = false, batch: String? = nil, chained: Bool = false,
     undoing: LayoutUndo? = nil
   ) {
@@ -147,6 +160,10 @@ extension Coordinator {
     else { return }
     guard let markers = actualBounds() else {
       message = L("无法确认分隔位置，请按住 ⌘ 拖动图标后刷新。")
+      return
+    }
+    if !automatic, layoutSession, moveRequest == nil, expandedBounds?.matches(markers) == false {
+      rescanMoved()
       return
     }
     if neighbor == nil && markers.zone(item.frame.midX) == zone {
@@ -199,7 +216,7 @@ extension Coordinator {
     if !automatic { message = L("正在核对位置，请暂时不要移动鼠标。") }
     let initial = NSEvent.mouseLocation
     actionJob = Task {
-      var confirmed = false
+      var confirmed = false, stale = false
       defer {
         // Keep an undo that did not go through, so it can be tried again.
         if let undoing, !confirmed { undoStack.append(undoing) }
@@ -213,6 +230,7 @@ extension Coordinator {
             closeWhenFinished = false
             collapse()
           }
+          if stale && layoutSession { rescanMoved() }
         }
       }
       try? await Task.sleep(for: .milliseconds(automatic ? 65 : 380))
@@ -223,6 +241,7 @@ extension Coordinator {
       if let neighbor {
         guard latest.contains(neighbor), await discovery.hitTest(neighbor) else {
           trace.notice("move cancelled: neighbour changed")
+          stale = !latest.contains(neighbor) && latest.contains { $0.id == neighbor.id }
           if token == serial { message = L("目标位置已改变，请刷新后重试。") }
           return
         }
@@ -243,6 +262,7 @@ extension Coordinator {
         let pointer = hypot(NSEvent.mouseLocation.x - initial.x, NSEvent.mouseLocation.y - initial.y)
         let keys = NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).rawValue
         trace.notice("move cancelled: icon=\(live) markers=\(steady) pointer=\(Int(pointer)) buttons=\(NSEvent.pressedMouseButtons) keys=\(keys) current=\(token == self.serial)")
+        stale = !(live && steady) && latest.contains { $0.id == item.id && $0.pid == item.pid }
         if token == serial { message = L("位置或输入已变化，已取消分组。") }
         return
       }
@@ -353,13 +373,6 @@ extension Coordinator {
       } else if success, let undoing, case .moves(let moves) = undoing.change {
         moving = false
         undoMoves(Array(moves.dropFirst()), of: undoing)
-      } else if success, let next = remaining.first,
-        let target = result.first(where: { $0.id == next.id }), target.movable, target.unique,
-        after.zone(target.frame.midX) == next.from
-      {
-        moving = false
-        place(
-          target, in: next.zone, remaining: Array(remaining.dropFirst()), batch: batch, chained: true)
       }
     }
   }

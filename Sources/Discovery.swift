@@ -335,6 +335,39 @@ extension NSScreen {
   }
 }
 
+// Whether capturing is allowed is answered by another process, which can take 15 ms.
+// Within one batch an answer holds for half a second instead of for a single icon.
+struct AccessCheck {
+  private var confirmed: ContinuousClock.Instant?
+  mutating func allowed(
+    at now: ContinuousClock.Instant = .now, ask: () -> Bool = { CGPreflightScreenCaptureAccess() }
+  ) -> Bool {
+    if let confirmed, now - confirmed < .milliseconds(500) { return true }
+    guard ask() else {
+      confirmed = nil
+      return false
+    }
+    confirmed = now
+    return true
+  }
+}
+
+// macOS 26 cannot capture most icons while they are folded. After three misses in a
+// row an icon is tried only every 30 seconds, until a capture succeeds again.
+struct CaptureMisses {
+  private var missed = [String: (count: Int, next: ContinuousClock.Instant)]()
+  func due(_ ids: Set<String>, at now: ContinuousClock.Instant = .now) -> Set<String> {
+    ids.filter { id in missed[id].map { $0.count < 3 || now >= $0.next } ?? true }
+  }
+  mutating func record(
+    _ tried: Set<String>, captured: Set<String>, at now: ContinuousClock.Instant = .now
+  ) {
+    for id in tried {
+      missed[id] = captured.contains(id) ? nil : ((missed[id]?.count ?? 0) + 1, now + .seconds(30))
+    }
+  }
+}
+
 enum Snapshots {
   struct Candidate {
     let pid: pid_t
@@ -439,7 +472,8 @@ enum Snapshots {
   private static func captureBatch(
     _ items: [Item], factors: [(CGRect, CGFloat)], notches: [CGRect], scale: CGFloat, visibleBand: CGRect?, discovery: Discovery?
   ) async -> [String: CGImage] {
-    guard !Task.isCancelled, !items.isEmpty, CGPreflightScreenCaptureAccess(),
+    var access = AccessCheck()
+    guard !Task.isCancelled, !items.isEmpty, access.allowed(),
       let content = try? await SCShareableContent.excludingDesktopWindows(
         true, onScreenWindowsOnly: false)
     else { return [:] }
@@ -461,7 +495,7 @@ enum Snapshots {
       var output = [String: CGImage]()
       for (position, item) in items.enumerated() {
         if position >= 2, let (id, image) = await group.next() { output[id] = image }
-        guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else {
+        guard !Task.isCancelled, access.allowed() else {
           group.cancelAll()
           return [:]
         }
@@ -484,6 +518,7 @@ enum Snapshots {
   private actor CaptureBatch {
     let windows: [SCWindow]
     let notches: [CGRect]
+    private var access = AccessCheck()
     init(_ windows: sending [SCWindow], notches: [CGRect]) {
       self.windows = windows
       self.notches = notches
@@ -524,7 +559,7 @@ enum Snapshots {
       // Limit the fallback to a visible, identity-checked status item while expanded.
       guard !Task.isCancelled, let band = visibleBand, let discovery, item.unique,
         let rect = Snapshots.cropRect(item.frame, in: band, excluding: notches),
-        await discovery.hitTest(item), !Task.isCancelled, CGPreflightScreenCaptureAccess(),
+        await discovery.hitTest(item), !Task.isCancelled, access.allowed(),
         let image = await Self.areaImage(rect),
         !Task.isCancelled, await discovery.hitTest(item)
       else { return nil }

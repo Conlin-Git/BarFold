@@ -45,8 +45,14 @@ extension Coordinator {
         trace.notice("ignored link")
         continue
       }
-      run(command)
+      // The link that starts the app arrives before it has finished launching.
+      if entry == nil { launchCommands.append(command) } else { run(command) }
     }
+  }
+  func runLaunchCommands() {
+    let commands = launchCommands
+    launchCommands = []
+    for command in commands { run(command) }
   }
   func run(_ command: Command) {
     // A link can start the app. Icons are only known after the first scan.
@@ -95,12 +101,26 @@ extension Coordinator {
       return
     }
     let known = items.filter { $0.unique && !$0.isSystemIndicator }
-    let item = known.first { $0.id == name } ?? known.compactMap { item in
+    let ranked = known.compactMap { item in
       SearchKey(name: layout.title(item) + " " + item.name, bundle: item.bundle).rank(name)
         .map { (item, $0) }
-    }.min { $0.1 < $1.1 }?.0
-    guard let item else {
+    }
+    let best = ranked.map(\.1).min()
+    var matches = known.filter { $0.id == name }
+    if matches.isEmpty { matches = ranked.filter { $0.1 == best }.map(\.0) }
+    // A full name wins over longer ones that start with it.
+    let wanted = SearchKey.fold(name)
+    let exact = matches.filter {
+      [layout.title($0), $0.name, $0.bundle].map(SearchKey.fold).contains(wanted)
+    }
+    if exact.count == 1 { matches = exact }
+    guard let item = matches.first else {
       presentHint(self)(L("没有找到“\(name)”的菜单栏图标。"))
+      return
+    }
+    guard matches.count == 1 else {
+      let names = matches.prefix(3).map(layout.title).joined(separator: "、")
+      presentHint(self)(L("“\(name)”对应 \(matches.count) 个图标：\(names)。请使用完整名称。"))
       return
     }
     closeSearch()

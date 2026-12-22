@@ -68,28 +68,50 @@ extension Coordinator {
   // Look only while a rule needs it, and judge the rules when an answer changes.
   func scheduleConditionPoll() {
     let interval = automation.rules.filter(\.enabled).compactMap(\.condition.pollInterval).min()
-    guard let interval, !screenLocked else {
+    guard let interval, !screenLocked, state != .paused else {
       conditionTimer?.invalidate()
       conditionTimer = nil
+      pollJob?.cancel()
+      pollJob = nil
       return
     }
     guard conditionTimer?.timeInterval != interval else { return }
     conditionTimer?.invalidate()
     conditionTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.pollConditions() }
+      MainActor.assumeIsolated { self?.samplePoll() }
     }
     conditionTimer?.tolerance = interval / 5
   }
-  func pollConditions() {
-    let now = readContext()
+  // Core Audio asks another process about every recording app, which can take a while.
+  // Keep that off the main thread. A change is read once more when it is judged.
+  func samplePoll() {
+    guard pollJob == nil else { return }
+    guard sensors.contains(.microphone) else {
+      pollConditions()
+      return
+    }
+    pollJob = Task { [weak self] in
+      guard let read = self?.readMicrophone else { return }
+      let microphone = await read()
+      guard let self, !Task.isCancelled else { return }
+      pollJob = nil
+      pollConditions(microphone: microphone)
+    }
+  }
+  private var sensors: Set<ConditionContext.Sensor> {
+    Set(automation.rules.filter(\.enabled).compactMap(\.condition.sensor))
+  }
+  func pollConditions(microphone: Bool? = nil) {
+    let now = readContext(microphone: microphone)
     let active = Set(automation.rules.filter { $0.enabled && $0.condition.holds(in: now) }.map(\.id))
     if active != activeRules { evaluateAutomation() }
   }
   // Muting in a call can stop the recording for a moment. A device counts as in
   // use until it has been idle for a while.
-  func readContext() -> ConditionContext {
-    let sensors = Set(automation.rules.filter(\.enabled).compactMap(\.condition.sensor))
-    var now = context(sensors)
+  func readContext(microphone: Bool? = nil) -> ConditionContext {
+    let sensors = sensors
+    var now = context(microphone == nil ? sensors : sensors.subtracting([.microphone]))
+    if let microphone { now.microphone = microphone }
     let time = ProcessInfo.processInfo.systemUptime
     if now.camera { cameraSeen = time }
     if now.microphone { microphoneSeen = time }
@@ -126,10 +148,13 @@ extension Coordinator {
       }
       judging = false
       if holdWanted { openHeld() } else if heldOpen { collapse() }
+      let resumed = resumedFromPause
+      resumedFromPause = false
       // A switch that is due while presenting is offered afterwards.
       guard !quiet else { return }
       if result.seen != seen { defaults.set(result.seen, forKey: "automationSeen") }
-      if let profile = result.profile { proposeProfile(profile) }
+      // One that came due while paused is not.
+      if let profile = result.profile, !resumed { proposeProfile(profile) }
     }
   }
   // Keep the folded section in the menu bar itself. No icon is dragged for this.

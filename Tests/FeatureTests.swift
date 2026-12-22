@@ -44,6 +44,20 @@ import Combine
     folders()
     try await folderStrip(root, screen)
     try await backups(screen)
+    try quitting(screen)
+    try await foldedRelaunch(root, screen)
+    try await heldLaunches(root, screen)
+    try await lockedLaunches(root, screen)
+    try await launchLinks(root, screen)
+    await interruptedMoves(screen)
+    try await ordinaryLooks(root, screen)
+    try await settledGroups(root, screen)
+    await hideEveryIcon(screen)
+    try await movedIcons(root, screen)
+    await lockedStrip(screen)
+    profileUndo(screen)
+    await conditionPolls(screen)
+    await ambiguousLinks(screen)
   }
   private static func use(_ values: [String: Any]) {
     UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
@@ -1295,5 +1309,1020 @@ import Combine
     model.shortcuts.replaceAll([:])
     model.expand()
     print("PASS · 完整备份可还原布局、文件夹、配置、快捷键和设置，先留安全副本，移动图标前询问")
+  }
+
+  private static func quitting(_ screen: NSScreen) throws {
+    defer { use(["normal": false, "keepStrip": false, "autoRehide": true]) }
+    let file = URL.applicationSupportDirectory.appendingPathComponent("BarFold/layout.json")
+    let modes: [(Bool, BarTrigger, Coordinator.State)] = [
+      (true, .icon, .closed), (true, .icon, .normal), (false, .hover, .closed),
+      (false, .click, .closed), (false, .icon, .floating), (false, .icon, .closed),
+      (false, .icon, .expanded), (false, .icon, .paused),
+    ]
+    for (index, (normal, trigger, state)) in modes.enumerated() {
+      use(["normal": normal, "trigger": trigger.rawValue, "keepStrip": false])
+      let model = Coordinator()
+      let bar = FakeBar(model, on: screen)
+      bar.arrange()
+      model.timer = Timer(timeInterval: 0.05, repeats: true) { _ in }
+      model.state = state
+      model.schedulePointerCheck()
+      let watching = state == .normal || state == .floating || state == .closed && (normal || trigger != .icon)
+      precondition(!model.monitorMask.isEmpty == watching && (model.globalMonitor != nil) == watching)
+      model.layout.rules = [Rule(id: "quit\(index)", name: "quit", zone: .folded)]
+      model.save()
+      autoreleasepool {
+        model.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+      }
+      precondition(
+        model.localMonitor == nil && model.globalMonitor == nil && model.monitorMask.isEmpty
+          && model.timer == nil && model.conditionTimer?.isValid != true, "退出时又装上了监听或定时器")
+      precondition(model.state == (state == .paused ? .paused : .expanded))
+      precondition(bar.a.length == 16 && bar.b.length == 16, "退出后应恢复显示全部图标")
+      let saved = try Layout.load(file)
+      precondition(saved.rules.map(\.id) == ["quit\(index)"], "退出前没有写完布局")
+    }
+    try? FileManager.default.removeItem(at: file)
+    try? FileManager.default.removeItem(at: file.appendingPathExtension("bak"))
+    print("PASS · 装有鼠标监听时正常退出，不重新安装监听，恢复图标并写完布局")
+  }
+
+  // The system can put the icon of a relaunched app on the far left.
+  private static func foldedRelaunch(_ root: URL, _ screen: NSScreen) async throws {
+    // Nothing here sets "pending", so a drag would not be held back by it.
+    use(["normal": false, "keepStrip": false, "autoRehide": true])
+    func start(_ app: Fixture) async -> (Coordinator, FakeBar) {
+      FakeAX.icons = [:]
+      let model = Coordinator()
+      model.layout.rules = [
+        Rule(id: app.iconID, name: "Fixture", zone: .folded),
+        Rule(id: "org.example.other#single", name: "Other", zone: .pinned),
+      ]
+      model.presentHint = { _ in { _ in preconditionFailure("已有分组的图标不应提示") } }
+      let bar = FakeBar(model, on: screen)
+      bar.folded = [app.pid]
+      bar.arrange()
+      model.rescanSoon(close: true)
+      let ready = await wait { model.state == .closed && !model.items.isEmpty }
+      precondition(ready)
+      return (model, bar)
+    }
+    func relaunch(_ old: Fixture, _ model: Coordinator, _ bar: FakeBar) async throws -> Fixture {
+      old.quit()
+      model.items.removeAll { $0.pid == old.pid }
+      let app = try await Fixture(root)
+      FakeAX.icons = [:]
+      bar.folded = []
+      bar.hidden = [app.pid]
+      bar.arrange()
+      return app
+    }
+    func check(_ model: Coordinator, _ app: Fixture, _ path: String) async {
+      let found = await wait { model.items.map(\.pid) == [app.pid] }
+      let rule = model.layout.rules[0]
+      precondition(found && rule.zone == .folded && rule.displacedTo == .hidden, "\(path)丢失收纳分组")
+      precondition(model.layout.persisted.rules[0].zone == .folded)
+      precondition(model.layout.strip(model.items).map(\.pid) == [app.pid], "工具条应保留这个图标")
+      precondition(model.pendingPins.isEmpty && model.pinJob == nil, "收纳图标不应自动拖动")
+    }
+
+    // Seen while it starts, and again a moment later at the same place.
+    let first = try await Fixture(root)
+    let (model, bar) = await start(first)
+    let app = try await relaunch(first, model, bar)
+    defer { app.quit() }
+    model.appListChanged(NSRunningApplication(processIdentifier: app.pid)!, quitting: false)
+    await check(model, app, "启动补查")
+    let settled = await wait { model.pendingApps[app.pid] == nil }
+    precondition(settled)
+    await check(model, app, "再次核对")
+    FakeAX.pressed = []
+    model.reveal()
+    model.activate(model.strip.items[0])
+    let pressed = await wait { FakeAX.pressed == [app.pid] }
+    precondition(pressed && bar.a.length == 16 && bar.b.length == 16, "应能从工具条打开错位的收纳图标")
+    model.collapse()
+    // Back between the markers the note is gone.
+    bar.hidden = []
+    bar.folded = [app.pid]
+    bar.arrange()
+    model.refreshIcons()
+    let back = await wait { model.state == .closed && model.layout.rules[0].displacedTo == nil }
+    precondition(back && model.layout.rules[0].zone == .folded)
+    model.expand()
+
+    // Found only later, when the strip opens.
+    let second = try await Fixture(root)
+    let (other, otherBar) = await start(second)
+    let late = try await relaunch(second, other, otherBar)
+    defer { late.quit() }
+    other.stopMembership(clear: true)
+    other.lookInterval = 0
+    other.reveal()
+    await check(other, late, "打开浮条时的补查")
+    other.expand()
+
+    // A pin that was given up while the app started must not be dragged back.
+    var layout = Layout()
+    layout.rules = [Rule(id: "org.example.a#single", name: "a", zone: .folded)]
+    let markers = Boundaries(
+      a: CGRect(x: -250, y: 0, width: 16, height: 24), b: CGRect(x: -100, y: 0, width: 640, height: 24),
+      entry: CGRect(x: 600, y: 0, width: 24, height: 24))
+    let icon = Item(
+      id: "org.example.a#single", name: "a", pid: 1, bundle: "org.example.a",
+      frame: CGRect(x: -300, y: 0, width: 24, height: 24), stable: true, movable: true, unique: true)
+    _ = layout.registerCollapsed([icon], before: markers, after: markers, knownPins: [], keepFolded: true)
+    precondition(layout.rules[0].zone == .folded && layout.rules[0].displacedTo == .hidden)
+    var inline = Layout()
+    inline.rules = [Rule(id: icon.id, name: "a", zone: .folded)]
+    _ = inline.registerCollapsed([icon], before: markers, after: markers, knownPins: [])
+    precondition(inline.rules[0].zone == .hidden, "普通模式仍以实际分区为准")
+    print("PASS · 聚合模式下收纳应用重启后保留分组和工具条入口，不自动拖动，普通模式不变")
+  }
+
+  // A condition can keep the section open all day. Apps still come and go.
+  private static func heldLaunches(_ root: URL, _ screen: NSScreen) async throws {
+    let base: [String: Any] = ["normal": false, "keepStrip": false, "autoRehide": true, "pending": true]
+    defer {
+      use(["normal": false, "keepStrip": false, "autoRehide": true])
+      UserDefaults.standard.removeObject(forKey: "automationSeen")
+    }
+    enum Launch { case folded, displaced, unknown }
+    for (normal, launch) in [
+      (false, Launch.folded), (false, .displaced), (false, .unknown), (true, .unknown),
+    ] {
+      use(base.merging(["normal": normal]) { $1 })
+      FakeAX.icons = [:]
+      let old = try await Fixture(root)
+      let model = Coordinator()
+      let bar = FakeBar(model, on: screen)
+      var hints = [String]()
+      model.presentHint = { _ in { hints.append($0) } }
+      model.context = { _ in ConditionContext(external: true) }
+      model.automationDelay = .milliseconds(10)
+      model.layout.rules = [Rule(id: "org.example.other#single", name: "Other", zone: .folded)]
+      if launch != .unknown {
+        model.layout.rules.append(Rule(id: old.iconID, name: "Fixture", zone: .folded))
+        bar.folded = [old.pid]
+      }
+      bar.arrange()
+      model.rescanSoon(close: true, forceScan: true)
+      let ready = await wait { model.state == .closed && model.items.isEmpty == (launch == .unknown) }
+      precondition(ready)
+      model.updateAutomation { $0.rules = [.init(condition: .external, action: .keepOpen)] }
+      let held = await wait { model.heldOpen }
+      precondition(held)
+      model.stopMembership(clear: true)
+      old.quit()
+      model.items.removeAll { $0.pid == old.pid }
+
+      let app = try await Fixture(root)
+      defer { app.quit() }
+      FakeAX.icons = [:]
+      bar.folded = launch == .folded ? [app.pid] : []
+      bar.hidden = launch == .folded ? [] : [app.pid]
+      bar.arrange()
+      var seen = [Coordinator.State]()
+      let watch = model.$state.dropFirst().sink { seen.append($0) }
+      let widths = (bar.a.lengths.count, bar.b.lengths.count)
+      model.appListChanged(NSRunningApplication(processIdentifier: app.pid)!, quitting: false)
+      let found = await wait { model.items.contains { $0.pid == app.pid } && model.pendingApps[app.pid] == nil }
+      precondition(found, "保持展开期间重启的应用没有被识别")
+      let rule = model.layout.rules.first { $0.id == app.iconID }
+      switch launch {
+      case .folded: precondition(rule?.zone == .folded && rule?.displacedTo == nil && hints.isEmpty)
+      case .displaced: precondition(rule?.zone == .folded && rule?.displacedTo == .hidden && hints.isEmpty)
+      case .unknown: precondition(rule?.zone == .hidden && rule?.isNew == true && hints.count == 1)
+      }
+      // The search panel and the shortcut of the icon rely on this list.
+      precondition(model.items.map(\.pid) == [app.pid])
+      precondition(
+        seen.isEmpty && model.heldOpen && widths == (bar.a.lengths.count, bar.b.lengths.count),
+        "识别时不应收起或闪动")
+      precondition(model.pendingPins.isEmpty && model.pinJob == nil)
+      watch.cancel()
+      model.updateAutomation { $0.rules = [] }
+      let released = await wait { model.state == .closed }
+      precondition(released)
+      model.expand()
+    }
+
+    // An app with a pin still waits for the fold, where a displaced icon can be restored.
+    use(base)
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.arrange()
+    model.expandedBounds = model.actualBounds()
+    model.holdWanted = true
+    model.state = .closed
+    let held = await wait { model.heldOpen }
+    let pinned = ProcessInfoItem(pid: 7, bundle: "org.example.pin", name: "pin")
+    model.pendingApps[7] = .init(process: pinned, pins: ["org.example.pin#single"])
+    model.stopMembership()
+    model.refreshMembership()
+    precondition(held && model.membershipJob == nil && model.pendingApps[7] != nil)
+    model.holdWanted = false
+    model.expand()
+    print("PASS · 保持展开期间识别重启和新开的应用，不收起、不闪动、不拖动，常驻应用仍等收起后找回")
+  }
+
+  // Locking starts and stops processes of the system itself.
+  private static func lockedLaunches(_ root: URL, _ screen: NSScreen) async throws {
+    let base: [String: Any] = ["normal": false, "keepStrip": false, "autoRehide": true, "pending": true]
+    use(base)
+    defer {
+      use(["normal": false, "keepStrip": false, "autoRehide": true])
+      UserDefaults.standard.removeObject(forKey: "automationSeen")
+    }
+    let helper = try await Fixture(root)
+    defer { helper.quit() }
+    func start(_ zone: Zone) async -> (Coordinator, FakeBar) {
+      FakeAX.icons = [:]
+      let model = Coordinator()
+      model.layout.rules = [
+        Rule(id: helper.iconID, name: "Fixture", zone: zone),
+        Rule(id: "org.example.other#single", name: "Other", zone: .pinned),
+      ]
+      model.presentHint = { _ in { _ in } }
+      model.unlockDelay = .milliseconds(20)
+      model.context = { _ in ConditionContext(external: true) }
+      model.automationDelay = .milliseconds(10)
+      let bar = FakeBar(model, on: screen)
+      bar.arrange()
+      model.rescanSoon(close: true)
+      let ready = await wait { model.state == .closed }
+      precondition(ready)
+      model.stopMembership(clear: true)
+      return (model, bar)
+    }
+    let process = NSRunningApplication(processIdentifier: helper.pid)!
+    for state in [Coordinator.State.closed, .floating] {
+      let (model, bar) = await start(.folded)
+      model.state = state
+      var seen = [Coordinator.State]()
+      let watch = model.$state.dropFirst().sink { seen.append($0) }
+      model.lockScreen()
+      // It starts while the screen is locked and shows its icon.
+      model.appListChanged(process, quitting: false)
+      bar.folded = [helper.pid]
+      bar.arrange()
+      precondition(!model.changedWhileLocked && model.pendingApps[helper.pid] != nil)
+      model.unlockScreen()
+      let found = await wait { model.items.map(\.pid) == [helper.pid] }
+      precondition(found && seen.isEmpty, "解锁后不应整排展开，仍应识别新启动的应用：\(seen)")
+      precondition(state != .floating || model.strip.items.map(\.pid) == [helper.pid])
+      // One that quit while locked leaves the list at once.
+      model.lockScreen()
+      model.appListChanged(process, quitting: true)
+      model.unlockScreen()
+      try? await Task.sleep(for: .milliseconds(80))
+      precondition(model.items.isEmpty && seen.isEmpty && model.unlockJob == nil)
+      // A display change behind the lock screen still counts.
+      model.lockScreen()
+      model.appListChanged(process, quitting: false)
+      model.screenChanged()
+      model.unlockScreen()
+      let scanned = await wait { seen.contains(.expanded) && model.state == .closed }
+      precondition(scanned && model.items.map(\.pid) == [helper.pid], "锁屏期间换屏后仍应重新识别")
+      watch.cancel()
+      model.expand()
+    }
+    // An unfolded bar, for example the layout page, is read again.
+    let (open, _) = await start(.folded)
+    open.expand()
+    open.lockScreen()
+    open.appListChanged(process, quitting: false)
+    precondition(open.changedWhileLocked)
+    open.unlockScreen()
+    try? await Task.sleep(for: .milliseconds(60))
+    precondition(open.busy && !open.foldAfterScan && open.state == .expanded)
+    open.expand()
+
+    // A pinned app that starts behind a held section is found behind the fold.
+    let (held, bar) = await start(.pinned)
+    held.updateAutomation { $0.rules = [.init(condition: .external, action: .keepOpen)] }
+    let ready = await wait { held.heldOpen }
+    precondition(ready)
+    held.lockScreen()
+    held.appListChanged(process, quitting: false)
+    bar.hidden = [helper.pid]
+    bar.arrange()
+    precondition(held.heldOpen)
+    held.unlockScreen()
+    let looked = await wait { held.holdResumeAt != nil && held.state == .closed }
+    precondition(looked, "解锁后应收起以找回常驻图标")
+    let displaced = await wait { held.layout.rules[0].displacedTo == .hidden }
+    precondition(displaced && held.layout.rules[0].zone == .pinned)
+    held.updateAutomation { $0.rules = [] }
+    held.stopMembership(clear: true)
+    held.holdJob?.cancel()
+    held.expand()
+    print("PASS · 锁屏期间进程启停不再整排展开，解锁后补查新应用，换屏和布局页仍重新识别")
+  }
+
+  // AppKit delivers the link that starts the app before the launch has finished.
+  private static func launchLinks(_ root: URL, _ screen: NSScreen) async throws {
+    let base: [String: Any] = ["normal": false, "keepStrip": false, "autoRehide": true, "pending": true]
+    use(base)
+    defer {
+      use(["normal": false, "keepStrip": false, "autoRehide": true])
+      UserDefaults.standard.removeObject(forKey: "paused")
+    }
+    let app = try await Fixture(root)
+    defer { app.quit() }
+    var hints = [String]()
+    func launch(_ links: [String], paused: Bool = false, trusted: Bool = true) -> Coordinator {
+      FakeAX.icons = [:]
+      FakeAX.pressed = []
+      hints = []
+      let model = Coordinator()
+      model.presentHint = { _ in { hints.append($0) } }
+      model.application(NSApp, open: links.map { URL(string: $0)! })
+      precondition(hints.isEmpty && model.state == .expanded, "启动完成前不应执行链接：\(hints)")
+      // What the launch does next, without real status items.
+      model.layout.rules = [Rule(id: app.iconID, name: "Fixture", zone: .folded)]
+      model.automation.profiles = [
+        Profile(name: "办公", layout: model.layout, settings: .init(.standard))
+      ]
+      let bar = FakeBar(model, on: screen)
+      bars.append(bar)
+      bar.folded = [app.pid]
+      bar.arrange()
+      model.ax = trusted
+      if paused { model.state = .paused } else { model.rescanSoon(close: true) }
+      model.runLaunchCommands()
+      return model
+    }
+    var bars = [FakeBar]()
+
+    var model = launch(["barfold://open?name=fixture"])
+    let opened = await wait { FakeAX.pressed == [app.pid] }
+    precondition(opened && model.state == .interacting && hints.isEmpty)
+    model.expand()
+
+    model = launch(["barfold://search"])
+    precondition(!model.searchVisible)
+    let searching = await wait { model.searchVisible }
+    precondition(searching && model.search.results.count == 1)
+    model.closeSearch()
+    model.runLaunchCommands()
+    model.expand()
+    model.state = .closed
+    try? await Task.sleep(for: .milliseconds(60))
+    precondition(!model.searchVisible, "链接只应执行一次")
+    model.expand()
+
+    for link in ["toggle", "show"] {
+      model = launch(["barfold://" + link])
+      let shown = await wait { model.state == .floating }
+      precondition(shown)
+      model.expand()
+    }
+    model = launch(["barfold://all"])
+    try? await Task.sleep(for: .milliseconds(400))
+    precondition(model.state == .expanded && !model.foldAfterScan, "展开全部不应被启动时的收起覆盖")
+
+    model = launch(["barfold://profile?name=" + "办公".addingPercentEncoding(withAllowedCharacters: .alphanumerics)!])
+    let switched = await wait { model.automation.active != nil && model.state == .closed }
+    precondition(switched && hints == ["已切换到“办公”。"], "\(hints)")
+    model.expand()
+
+    model = launch(["barfold://resume"], paused: true)
+    precondition(model.state == .expanded && model.foldAfterScan)
+    model.expand()
+    model = launch(["barfold://search", "barfold://toggle"], paused: true)
+    precondition(model.state == .paused && !model.searchVisible && model.queuedCommand == nil)
+
+    // Without access nothing is known yet. The link is not kept for later.
+    FakeAX.on = false
+    model = launch(["barfold://search", "barfold://toggle"], trusted: false)
+    precondition(!model.searchVisible && model.state == .expanded)
+    precondition(model.queuedCommand == nil && model.launchCommands.isEmpty)
+    FakeAX.on = true
+    model.expand()
+
+    // The first fold failed and comes much later.
+    model.queuedCommand = .search
+    model.queuedAt -= 61
+    model.state = .closed
+    try? await Task.sleep(for: .milliseconds(60))
+    precondition(!model.searchVisible && model.queuedCommand == nil, "过期的链接不应再执行")
+    model.expand()
+
+    // A second link while the app runs is handled at once, as before.
+    model = launch([])
+    let folded = await wait { model.state == .closed }
+    precondition(folded)
+    model.application(NSApp, open: [URL(string: "barfold://show")!])
+    precondition(model.state == .floating && model.launchCommands.isEmpty)
+    model.expand()
+    UserDefaults.standard.removeObject(forKey: "paused")
+    print("PASS · 用链接启动时等启动完成再执行，只执行一次，暂停、未授权和运行中的链接保持原有行为")
+  }
+
+  private static func interruptedMoves(_ screen: NSScreen) async {
+    defer { use(["normal": false, "keepStrip": false, "autoRehide": true]) }
+    enum Event: CaseIterable { case display, sleep, lock }
+    enum Phase: CaseIterable { case scanning, dragging, leaving }
+    for normal in [false, true] {
+      for event in Event.allCases {
+        for phase in Phase.allCases {
+          use(["normal": normal, "keepStrip": false, "autoRehide": true, "pending": true])
+          FakeAX.icons = [:]
+          let model = Coordinator()
+          let bar = FakeBar(model, on: screen)
+          bar.arrange()
+          model.unlockDelay = .milliseconds(20)
+          var hints = [String](), done = 0
+          model.presentHint = { _ in { hints.append($0) } }
+          model.expandedBounds = model.actualBounds()
+          let request = MoveRequest(title: "切换到“办公”", zones: ["a": .folded]) { _ in done += 1 }
+          switch phase {
+          case .scanning:
+            model.state = .closed
+            model.requestMoves(request)
+          case .dragging:
+            model.moveRequest = request
+            model.moving = true
+          case .leaving:
+            // The layout page was closed while its icon was still on the way.
+            model.moving = true
+            model.closeWhenFinished = true
+          }
+          precondition(model.state == .expanded && !model.foldAfterScan)
+          switch event {
+          case .display: model.screenChanged()
+          case .sleep:
+            model.suspend()
+            precondition(model.foldedBeforeSleep)
+            model.screenChanged()
+          case .lock:
+            model.lockScreen()
+            model.unlockScreen()
+          }
+          let folded = await wait { model.state == .closed }
+          precondition(folded, "\(event) 打断移动后图标一直展开（\(phase)）")
+          let told = phase == .leaving ? [] : ["已中断：切换到“办公”。请稍后重试。"]
+          precondition(hints == told && done == 0, "\(event)/\(phase)：\(hints)")
+          precondition(model.moveRequest == nil && !model.closeWhenFinished && !model.moving)
+          model.expand()
+        }
+      }
+    }
+    // Unfolding everything by hand and editing the layout are not such a request.
+    use(["normal": false, "keepStrip": false, "autoRehide": true, "pending": true])
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.arrange()
+    var hints = [String]()
+    model.presentHint = { _ in { hints.append($0) } }
+    model.state = .closed
+    model.requestMoves(MoveRequest(title: "测试", zones: [:]) { _ in })
+    model.expand()
+    model.screenChanged()
+    precondition(model.state == .expanded && !model.foldAfterScan && hints.isEmpty, "手动展开全部后不应收起")
+    model.expand()
+    model.layoutSession = true
+    model.moveRequest = MoveRequest(title: "测试", zones: [:]) { _ in }
+    model.suspend()
+    model.screenChanged()
+    precondition(!model.foldAfterScan && hints.count == 1, "编辑布局时不应收起")
+    model.expand()
+
+    // The markers are gone as well. The fold is kept until they are back.
+    model.layoutSession = false
+    model.state = .closed
+    bar.unreadable = true
+    bar.arrange()
+    model.requestMoves(MoveRequest(title: "测试", zones: [:]) { _ in })
+    let gaveUp = await wait { model.moveRequest == nil }
+    precondition(gaveUp && model.foldWhenSettled && hints.count == 2)
+    model.expand()
+    print("PASS · 移动途中换屏、睡眠和锁屏会提示中断并恢复收起，手动展开和编辑布局不受影响")
+  }
+
+  // Ordinary mode folds without a scan, so nothing fills the list of icons.
+  private static func ordinaryLooks(_ root: URL, _ screen: NSScreen) async throws {
+    let base: [String: Any] = ["normal": true, "keepStrip": false, "autoRehide": true, "pending": true]
+    let prefs = UserDefaults.standard
+    use(base)
+    defer {
+      for key in ["trigger", "delay", "gap", "keepStrip", "autoRehide", "scrollReveal", "glassStrip",
+        "normalLeftMenu", "stripColumns", "automationSeen"] { prefs.removeObject(forKey: key) }
+      use(["normal": false, "keepStrip": false, "autoRehide": true])
+    }
+    let app = try await Fixture(root)
+    defer { app.quit() }
+    FakeAX.icons = [:]
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.folded = [app.pid]
+    bar.arrange()
+    var hints = [String](), seen = [Coordinator.State]()
+    model.presentHint = { _ in { hints.append($0) } }
+    model.badgeDelay = .milliseconds(15)
+    model.dockApps = { [Fixture.bundle] }
+    let label = Box(["org.example.barfold-fixture": "3"])
+    model.readBadges = { bundles in
+      await MainActor.run { label.value.filter { bundles.contains($0.key) } }
+    }
+    model.rescanSoon(close: true)
+    let shown = await wait { model.entryDot }
+    precondition(shown && model.items.isEmpty && model.state == .closed, "普通模式收起的应用有未读时应显示红点")
+    precondition(model.layout.rules.isEmpty && model.pendingPins.isEmpty, "只为角标查看，不应改动分组")
+    label.value = [:]
+    let cleared = await wait { !model.entryDot }
+    precondition(cleared)
+    label.value = [Fixture.bundle: "3"]
+    let again = await wait { model.entryDot }
+    precondition(again)
+
+    // One look is enough until an app starts or the displays change.
+    FakeAX.reads = [:]
+    for _ in 0..<3 {
+      model.reveal()
+      precondition(!model.entryDot)
+      model.collapse()
+    }
+    try? await Task.sleep(for: .milliseconds(900))
+    precondition(FakeAX.reads.isEmpty && model.entryDot, "普通开合不应重复查看")
+    let process = NSRunningApplication(processIdentifier: app.pid)!
+    model.appListChanged(process, quitting: true)
+    let gone = await wait { !model.entryDot }
+    precondition(gone && model.foldedItems.isEmpty)
+    model.layout.rules = [Rule(id: app.iconID, name: "Fixture", zone: .folded)]
+    model.appListChanged(process, quitting: false)
+    model.reveal()
+    model.collapse()
+    try? await Task.sleep(for: .milliseconds(900))
+    precondition(FakeAX.reads.isEmpty, "一分钟内只查看一次")
+    model.lookInterval = 0
+    model.reveal()
+    model.collapse()
+    let back = await wait { model.entryDot }
+    precondition(back && model.layout.rules[0].zone == .folded)
+
+    // A condition switches a profile. Ask only if an icon would have to move.
+    var same = Profile(name: "办公", layout: model.layout, settings: .init(prefs))
+    same.settings.gap = 10
+    var other = same
+    other.id = UUID()
+    other.name = "外出"
+    other.layout.rules[0].zone = .pinned
+    model.updateAutomation { $0.profiles = [same, other] }
+    let watch = model.$state.dropFirst().sink { seen.append($0) }
+    hints = []
+    model.proposeProfile(same.id)
+    let switched = await wait { model.automation.active == same.id }
+    precondition(switched && model.promptPanel == nil && hints == ["已切换到“办公”。"], "不需要移动时不应询问")
+    precondition(seen.isEmpty && prefs.double(forKey: "gap") == 10, "不需要移动时不应展开：\(seen)")
+    model.proposeProfile(other.id)
+    let asked = await wait { model.promptPanel != nil }
+    model.promptPanel?.orderOut(nil)
+    precondition(asked && model.automation.active == same.id && seen.isEmpty, "需要移动时应先询问")
+    precondition(model.moveRequest == nil && !model.moving)
+    model.promptPanel = nil
+    watch.cancel()
+    model.expand()
+
+    // In strip mode the answer waits for the scan that a display change started.
+    use(base.merging(["normal": false]) { $1 })
+    let strip = Coordinator()
+    let stripBar = FakeBar(strip, on: screen)
+    stripBar.folded = [app.pid]
+    stripBar.arrange()
+    strip.presentHint = { _ in { _ in } }
+    same.settings.normal = false
+    strip.updateAutomation { $0.profiles = [same] }
+    strip.state = .closed
+    strip.screenChanged()
+    strip.proposeProfile(same.id)
+    precondition(strip.items.isEmpty && strip.promptPanel == nil)
+    let settled = await wait { strip.automation.active == same.id }
+    precondition(settled && strip.promptPanel == nil && !strip.items.isEmpty, "识别完成前不应询问")
+    strip.updateAutomation { $0 = Automation() }
+    strip.expand()
+    strip.stopBadges()
+    model.stopBadges()
+    print("PASS · 普通模式显示未读红点，不改分组、不重复扫描，条件切换配置只在需要移动图标时询问")
+  }
+
+  // The icon already is in the wanted group, only its rule still names the old one.
+  private static func settledGroups(_ root: URL, _ screen: NSScreen) async throws {
+    use(["normal": false, "keepStrip": false, "autoRehide": true, "pending": true])
+    defer { use(["normal": false, "keepStrip": false, "autoRehide": true]) }
+    let app = try await Fixture(root)
+    defer { app.quit() }
+    var hints = [String]()
+    func displaced(_ zone: Zone) async -> Coordinator {
+      FakeAX.icons = [:]
+      hints = []
+      let model = Coordinator()
+      model.presentHint = { _ in { hints.append($0) } }
+      model.layout.rules = [
+        Rule(id: app.iconID, name: "Fixture", zone: zone),
+        Rule(id: "org.example.other#single", name: "Other", zone: .pinned),
+      ]
+      let bar = FakeBar(model, on: screen)
+      bars.append(bar)
+      bar.hidden = [app.pid]
+      bar.arrange()
+      model.rescanSoon(close: true)
+      let ready = await wait { model.state == .closed && model.layout.rules[0].displacedTo == .hidden }
+      precondition(ready && model.layout.rules[0].zone == zone && model.layout.strip(model.items).count == 1)
+      return model
+    }
+    var bars = [FakeBar]()
+    for zone in [Zone.pinned, .folded] {
+      let model = await displaced(zone)
+      model.pendingPins[app.iconID] = model.items[0]
+      model.moveIcons([app.iconID], to: .hidden)
+      let done = await wait { model.state == .closed && model.moveRequest == nil }
+      precondition(done && hints.last?.hasPrefix("已完成") == true)
+      precondition(
+        model.layout.rules[0].zone == .hidden && model.layout.rules[0].displacedTo == nil,
+        "提示已完成，但分组没有更新")
+      precondition(model.layout.strip(model.items).isEmpty && model.pendingPins.isEmpty)
+      precondition(!model.moving && !model.restoringPin && model.layout.rules[1].zone == .pinned)
+      model.expand()
+
+      // The same through a profile that keeps this icon hidden.
+      let other = await displaced(zone)
+      var layout = other.layout.persisted
+      layout.rules[0].zone = .hidden
+      let profile = Profile(name: "办公", layout: layout, settings: .init(.standard))
+      other.updateAutomation { $0.profiles = [profile] }
+      other.applyProfile(profile.id)
+      precondition(other.layout.rules[0].zone == .hidden && other.layout.rules[0].displacedTo == nil)
+      precondition(other.state == .closed && !other.moving && other.moveRequest == nil)
+      // A profile that wants another group leaves the rule to the real move.
+      other.layout.rules[0].zone = zone
+      other.layout.rules[0].displacedTo = .hidden
+      precondition(other.layout.settle([app.iconID: .folded]).isEmpty && other.layout.settle([:]).isEmpty)
+      precondition(other.layout.rules[0].zone == zone && other.layout.rules[0].displacedTo == .hidden)
+      other.updateAutomation { $0 = Automation() }
+      other.expand()
+    }
+    for key in ["trigger", "delay", "gap", "keepStrip", "autoRehide", "scrollReveal", "glassStrip",
+      "normalLeftMenu", "stripColumns"] { UserDefaults.standard.removeObject(forKey: key) }
+    // Seeing a displaced icon again is no decision of the user.
+    let model = await displaced(.pinned)
+    model.refreshIcons()
+    let again = await wait { model.state == .closed && !model.foldAfterScan }
+    precondition(again && model.layout.rules[0].zone == .pinned && model.layout.rules[0].displacedTo == .hidden)
+    model.expand()
+    print("PASS · 移动或切换到图标已在的分组时更新分组，不拖动，重新识别不改变分组")
+  }
+
+  private static func hideEveryIcon(_ screen: NSScreen) async {
+    use(["normal": false, "keepStrip": false, "autoRehide": true, "pending": true])
+    defer { use(["normal": false, "keepStrip": false, "autoRehide": true]) }
+    FakeAX.icons = [:]
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.arrange()
+    let markers = model.actualBounds()!
+    // Off the menu bar row counts as out of reach, like a place behind the notch.
+    func pinned(_ id: String, _ index: Int, reachable: Bool) -> Item {
+      Item(
+        id: id, name: id, pid: 4321, bundle: "org.example." + id,
+        frame: CGRect(
+          x: markers.entry.maxX + CGFloat(index) * 24, y: reachable ? 0 : 200, width: 24, height: 24),
+        stable: true, movable: true, unique: true)
+    }
+    model.expandedBounds = markers
+    model.layoutSession = true
+    for (reach, count) in [([false, true, false, true], 2), ([false, false], 0)] {
+      model.items = reach.enumerated().map { pinned("\($0)", $0, reachable: $1) }
+      model.layout.rules = model.items.map { Rule(id: $0.id, name: $0.id, zone: .pinned) }
+      precondition(model.hideCandidates == model.items.map(\.id))
+      model.hideIcons(model.hideCandidates)
+      // Take the place of the scan that comes first, which would not find these icons.
+      model.rescanJob?.cancel()
+      model.busy = false
+      model.startMoves()
+      if count > 0 {
+        // The first one is out of reach. The next one is on its way instead.
+        precondition(model.moving && model.moveRequest?.skipped == ["0"], "够不着的图标让全部隐藏整批终止")
+        model.expand()
+        precondition(!model.moving && model.moveRequest == nil && model.undoStack.isEmpty)
+      } else {
+        precondition(!model.moving && model.moveRequest == nil)
+        precondition(model.message == "还有 2 个图标没有移动。" + Coordinator.unreachable, model.message)
+        precondition(model.state == .expanded && !model.foldAfterScan, "在布局页不应收起")
+      }
+    }
+    model.layoutSession = false
+    model.expand()
+    print("PASS · 全部隐藏跳过够不着的图标并说明原因，其余继续，不离开布局页")
+  }
+
+  // A clock or a network meter to the right shifts every icon while the page is open.
+  private static func movedIcons(_ root: URL, _ screen: NSScreen) async throws {
+    use(["normal": false, "keepStrip": false, "autoRehide": true, "pending": true])
+    defer { use(["normal": false, "keepStrip": false, "autoRehide": true]) }
+    let app = try await Fixture(root)
+    defer { app.quit() }
+    FakeAX.icons = [:]
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.pinned = [app.pid]
+    bar.arrange()
+    var hints = [String]()
+    model.presentHint = { _ in { hints.append($0) } }
+    model.layoutSession = true
+    model.rescanSoon()
+    let ready = await wait { !model.items.isEmpty && !model.busy }
+    precondition(ready && model.state == .expanded)
+    func settled() async {
+      let done = await wait { !model.busy && !model.moving && model.items.first?.frame == FakeAX.icons[app.pid]![0].frame }
+      precondition(done, "位置变化后没有重新识别，再次勾选仍会失败")
+      // One scan per attempt, and no attempt of its own.
+      FakeAX.reads = [:]
+      try? await Task.sleep(for: .milliseconds(600))
+      precondition(FakeAX.reads.isEmpty && !model.busy && !model.moving, "不应反复识别或自动重试")
+      precondition(model.layout.rules.map(\.zone) == [.pinned] && model.undoStack.isEmpty)
+    }
+    // Shifted before the click.
+    bar.shift += 60
+    bar.arrange()
+    model.place(model.items[0], in: .folded)
+    precondition(!model.moving && model.busy && hints.count == 1)
+    await settled()
+    precondition(hints.count == 1)
+    // Now the positions are right again, and the same click gets on its way.
+    model.place(model.items[0], in: .folded)
+    precondition(model.moving && hints.count == 1)
+    // Shifted while it is being checked.
+    bar.shift += 12
+    bar.arrange()
+    let cancelled = await wait { hints.count == 2 }
+    precondition(cancelled && !model.moving && model.busy)
+    await settled()
+    precondition(hints.count == 2)
+    // A request reads the page first and then starts by itself, as the user asked.
+    bar.shift += 12
+    bar.arrange()
+    model.moveIcons([app.iconID], to: .folded)
+    precondition(!model.moving && model.busy && model.moveRequest != nil)
+    let started = await wait { model.moving }
+    precondition(started && hints.count == 2 && model.layoutSession)
+    model.expand()
+    // Without a shift a cancelled move changes nothing and scans nothing.
+    FakeAX.reads = [:]
+    model.place(model.items[0], in: .folded)
+    precondition(model.moving)
+    let ended = await wait { !model.moving }
+    precondition(ended && !model.busy && hints.count == 2 && FakeAX.reads[app.pid]! <= 2)
+    model.layoutSession = false
+    model.expand()
+    print("PASS · 图标位置变化后重新识别一次，再次操作可用，不反复识别也不自动重试拖动")
+  }
+
+  private static func lockedStrip(_ screen: NSScreen) async {
+    let prefs = UserDefaults.standard
+    let keys = ["normal", "keepStrip", "autoRehide", "scrollReveal", "glassStrip", "normalLeftMenu", "trigger",
+      "delay", "gap", "stripColumns", "symbol", "showItemNames", "foldOnSwitch", "unreadBadges",
+      "shortcuts", "automationSeen"]
+    // Settings are written to the domain of this test, so they must not be shadowed here.
+    use(["pending": true])
+    defer {
+      for key in keys { prefs.removeObject(forKey: key) }
+      try? FileManager.default.removeItem(at: Coordinator.safetyCopy)
+      use(["normal": false, "keepStrip": false, "autoRehide": true])
+    }
+    FakeAX.icons = [:]
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.arrange()
+    model.presentHint = { _ in { _ in } }
+    model.dockApps = { [] }
+    model.expandedBounds = model.actualBounds()
+    model.items = [icon("a")]
+    model.layout.rules = [Rule(id: "a", name: "a", zone: .folded)]
+    prefs.set(true, forKey: "keepStrip")
+    let locked = Profile(name: "锁定", layout: model.layout, settings: .init(prefs))
+    let backup = try! Backup.decode(model.makeBackup().encoded())
+    prefs.set(false, forKey: "keepStrip")
+    let open = Profile(name: "普通", layout: model.layout, settings: .init(prefs))
+    model.updateAutomation { $0.profiles = [locked, open] }
+    model.state = .closed
+
+    model.applyProfile(locked.id)
+    precondition(model.persistent && model.state == .floating, "切换到始终显示的配置后工具条没有出现")
+    precondition(model.strip.items.map(\.id) == ["a"])
+    // Hidden by hand with the shortcut, it stays hidden while the setting is the same.
+    model.collapse(force: true)
+    model.applyProfile(locked.id)
+    precondition(model.state == .closed)
+    model.applyProfile(open.id)
+    precondition(!model.persistent && model.state == .closed)
+    model.setQuiet(true)
+    model.applyProfile(locked.id)
+    precondition(model.state == .closed, "静默模式下不应出现")
+    model.setQuiet(false)
+    precondition(model.state == .floating)
+    model.collapse(force: true)
+    model.applyProfile(open.id)
+
+    model.restore(backup)
+    precondition(model.persistent && model.state == .floating, "恢复备份后工具条没有出现")
+    model.collapse(force: true)
+    model.promptPanel?.orderOut(nil)
+    model.updateAutomation { $0 = Automation() }
+    model.expand()
+    print("PASS · 切换配置或恢复备份打开始终显示后立即出现工具条，手动收起和静默模式优先")
+  }
+
+  private static func profileUndo(_ screen: NSScreen) {
+    use(["pending": true])
+    defer {
+      for key in ["normal", "keepStrip", "autoRehide", "scrollReveal", "glassStrip", "normalLeftMenu", "trigger",
+        "delay", "gap", "stripColumns"] { UserDefaults.standard.removeObject(forKey: key) }
+      use(["normal": false, "keepStrip": false, "autoRehide": true])
+    }
+    FakeAX.icons = [:]
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.arrange()
+    model.presentHint = { _ in { _ in } }
+    model.expandedBounds = model.actualBounds()
+    model.items = [icon("run"), icon("drift")]
+    func rule(_ id: String, _ zone: Zone, displaced: Zone? = nil) -> Rule {
+      var rule = Rule(id: id, name: id, zone: zone)
+      rule.displacedTo = displaced
+      return rule
+    }
+    let start = [
+      rule("run", .folded), rule("drift", .pinned, displaced: .hidden), rule("off", .pinned),
+      rule("late", .pinned), rule("moved", .pinned),
+    ]
+    model.layout.rules = start
+    var next = Layout()
+    next.rules = ["moved", "late", "off", "drift", "run"].map { rule($0, $0 == "run" ? .folded : .hidden) }
+    let profile = Profile(name: "外出", layout: next, settings: .init(.standard))
+    model.updateAutomation { $0.profiles = [profile] }
+    model.state = .closed
+    model.applyProfile(profile.id)
+    precondition(model.layout.rules == next.rules && model.undoStack.count == 1)
+
+    // Since then one app started, one was moved by hand and quit, and a new one was learned.
+    model.items.append(icon("late"))
+    model.layout.rules[model.layout.rules.firstIndex { $0.id == "moved" }!].zone = .folded
+    model.layout.rules.append(rule("new", .folded))
+    model.expand()
+    model.undoLayout()
+    let zones = model.layout.zones
+    precondition(model.layout.rules.map(\.id) == ["run", "drift", "off", "late", "moved", "new"])
+    precondition(zones["off"] == .pinned, "撤销切换配置没有还原未运行应用的分组")
+    precondition(model.layout.rules[1] == start[1], "错位图标应恢复原来的分组和实际位置")
+    precondition(zones["late"] == .hidden && zones["moved"] == .folded && zones["new"] == .folded, "之后的改动不应被撤销")
+    precondition(zones["run"] == .folded && model.undoStack.isEmpty && !model.moving)
+
+    // Other edits still keep every group as it is now.
+    let before = model.layout
+    model.layout.move("off", onto: "run")
+    model.recordRows("排序", before: before)
+    model.layout.rules[model.layout.rules.firstIndex { $0.id == "off" }!].zone = .hidden
+    model.undoLayout()
+    precondition(model.layout.rules.map(\.id) == before.rules.map(\.id) && model.layout.zones["off"] == .hidden)
+    model.updateAutomation { $0 = Automation() }
+    model.expand()
+    print("PASS · 撤销切换配置还原未运行应用的分组，之后启动、移动和新认识的应用不受影响")
+  }
+
+  private static func conditionPolls(_ screen: NSScreen) async {
+    use(["normal": false, "keepStrip": false, "autoRehide": true, "pending": true])
+    defer {
+      use(["normal": false, "keepStrip": false, "autoRehide": true])
+      UserDefaults.standard.removeObject(forKey: "automationSeen")
+    }
+    FakeAX.icons = [:]
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.arrange()
+    model.presentHint = { _ in { _ in } }
+    model.expandedBounds = model.actualBounds()
+    model.items = [icon("a")]
+    let sensors = Box([Set<ConditionContext.Sensor>]()), reads = Box(0), using = Box(false)
+    model.context = {
+      sensors.value.append($0)
+      return ConditionContext(microphone: using.value)
+    }
+    model.readMicrophone = {
+      await MainActor.run { reads.value += 1 }
+      try? await Task.sleep(for: .milliseconds(30))
+      return await MainActor.run { using.value }
+    }
+    model.automationDelay = .milliseconds(5)
+    model.mediaGrace = 0.01
+    model.state = .closed
+    model.updateAutomation { $0.rules = [.init(condition: .microphone, action: .quiet)] }
+    await model.automationJob?.value
+    precondition(model.conditionTimer != nil && !model.quiet)
+    // Overlapping polls share one answer, and the main thread does not ask for it.
+    sensors.value = []
+    for _ in 0..<3 { model.samplePoll() }
+    await model.pollJob?.value
+    precondition(reads.value == 1 && sensors.value == [[]], "轮询仍在主线程查询麦克风")
+    using.value = true
+    model.samplePoll()
+    let quiet = await wait { model.quiet }
+    precondition(quiet && sensors.value.last == [.microphone])
+    using.value = false
+    try? await Task.sleep(for: .milliseconds(20))
+    model.samplePoll()
+    let ended = await wait { !model.quiet }
+    precondition(ended)
+    // Leaving quiet mode judges the conditions once more.
+    await model.automationJob?.value
+
+    // Pausing stops the timer and drops an answer that is still on its way.
+    using.value = true
+    model.samplePoll()
+    let pending = model.pollJob
+    model.state = .paused
+    await pending?.value
+    try? await Task.sleep(for: .milliseconds(30))
+    precondition(model.conditionTimer == nil && model.pollJob == nil && !model.quiet, "暂停管理后仍在轮询")
+    model.evaluateAutomation()
+    precondition(model.conditionTimer == nil)
+    model.automationJob?.cancel()
+    model.state = .closed
+    let resumed = await wait { model.quiet }
+    precondition(resumed && model.conditionTimer != nil, "恢复管理后应重新判断条件")
+    using.value = false
+    try? await Task.sleep(for: .milliseconds(20))
+    model.samplePoll()
+    let calm = await wait { !model.quiet }
+    precondition(calm)
+    await model.automationJob?.value
+
+    // A switch that came due while paused is the new starting point, as before.
+    let profile = Profile(name: "办公", layout: model.layout, settings: .init(.standard))
+    model.updateAutomation {
+      $0 = Automation(profiles: [profile], rules: [.init(condition: .microphone, action: .profile(profile.id))])
+    }
+    await model.automationJob?.value
+    model.state = .paused
+    using.value = true
+    model.state = .closed
+    await model.automationJob?.value
+    precondition(model.automation.active == nil && model.promptPanel == nil && !model.resumedFromPause)
+    model.updateAutomation { $0 = Automation() }
+    model.expand()
+    // The real reading comes from another thread and leaves the device closed.
+    _ = await MediaUse.sampleMicrophone()
+    for key in ["trigger", "delay", "gap", "scrollReveal", "glassStrip", "normalLeftMenu", "stripColumns"] {
+      UserDefaults.standard.removeObject(forKey: key)
+    }
+    print("PASS · 麦克风在后台查询且不重叠，暂停管理时停止轮询，恢复后重新判断")
+  }
+
+  private static func ambiguousLinks(_ screen: NSScreen) async {
+    use(["normal": false, "keepStrip": false, "autoRehide": true, "pending": true])
+    defer { use(["normal": false, "keepStrip": false, "autoRehide": true]) }
+    FakeAX.icons = [:]
+    let model = Coordinator()
+    let bar = FakeBar(model, on: screen)
+    bar.arrange()
+    model.expandedBounds = model.actualBounds()
+    var hints = [String]()
+    model.presentHint = { _ in { hints.append($0) } }
+    model.items = [
+      icon("ime", name: "微信输入法"), icon("chat", name: "微信"), icon("one", name: "Meter · 1"),
+      icon("two", name: "Meter · 2"), icon("mail", name: "Mail"), icon("mail.helper", name: "Sync"),
+    ]
+    model.layout.rules = model.items.map { Rule(id: $0.id, name: $0.name, zone: .folded) }
+    model.layout.rename("mail.helper", to: "同步助手")
+    // The icon that was opened names itself, because no app stands behind it here.
+    func open(_ name: String) async -> String? {
+      hints = []
+      model.state = .closed
+      model.message = ""
+      model.run(.open(name, secondary: false))
+      guard hints.isEmpty else {
+        precondition(model.state == .closed && model.actionJob?.isCancelled != false, "名称不唯一时不应打开图标")
+        return nil
+      }
+      precondition(model.state == .interacting)
+      _ = await wait { !model.message.isEmpty }
+      let opened = model.items.first { model.message.contains("“\($0.name)”") }?.id
+      model.collapse()
+      return opened
+    }
+    for (name, id) in [
+      ("微信", "chat"), ("微信输入法", "ime"), ("输入法", "ime"), ("mail", "mail"), ("Meter · 2", "two"),
+      ("two", "two"), ("同步助手", "mail.helper"), ("org.example.mail", "mail"), ("tongbu", "mail.helper"),
+    ] {
+      let opened = await open(name)
+      precondition(opened == id, "\(name) 应打开 \(id)，实际为 \(opened ?? "无")：\(hints)")
+    }
+    let several = await open("Meter")
+    precondition(several == nil && hints == ["“Meter”对应 2 个图标：Meter · 1、Meter · 2。请使用完整名称。"], "\(hints)")
+    let none = await open("不存在")
+    precondition(none == nil && hints == ["没有找到“不存在”的菜单栏图标。"])
+    model.expand()
+    print("PASS · 链接名称唯一或完全相同时打开图标，对应多个图标时提示而不是打开第一个")
   }
 }

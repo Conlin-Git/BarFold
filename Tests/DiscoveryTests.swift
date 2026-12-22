@@ -138,6 +138,47 @@ import Foundation
     }
     precondition(Geometry.cellWidth(24, gap: 0) == 34)
     precondition(Geometry.cellWidth(24, gap: 10) == 44)
+    // 26 icons, 30 ms each. A withdrawn permission is noticed within half a second.
+    var access = AccessCheck(), asked = 0, granted = true
+    let begin = ContinuousClock.now
+    func check(_ milliseconds: Int) -> Bool {
+      access.allowed(at: begin + .milliseconds(milliseconds)) {
+        asked += 1
+        return granted
+      }
+    }
+    precondition((0..<26).allSatisfy { check($0 * 30) } && asked == 2)
+    granted = false
+    precondition(check(26 * 30) && !check(1020) && !check(1021) && asked == 4)
+    granted = true
+    precondition(check(1022) && check(1100) && asked == 5)
+    print("PASS · 一批 26 个图标只查询 2 次录屏权限，撤销后半秒内停止，拒绝不缓存")
+
+    // An open strip for one minute, a round every two seconds.
+    func rounds(_ capturable: (String, Int) -> Bool) -> (rounds: Int, captures: [String: Int], last: [String: Int]) {
+      var misses = CaptureMisses(), rounds = 0
+      var captures = [String: Int](), last = [String: Int]()
+      for second in stride(from: 0, to: 60, by: 2) {
+        let now = begin + .seconds(second)
+        let due = misses.due(["a", "b", "c"], at: now)
+        if !due.isEmpty { rounds += 1 }
+        for id in due { captures[id, default: 0] += 1 }
+        let captured = due.filter { capturable($0, second) }
+        for id in captured { last[id] = second }
+        misses.record(due, captured: captured, at: now)
+      }
+      return (rounds, captures, last)
+    }
+    let never = rounds { _, _ in false }
+    precondition(never.rounds == 4 && never.captures.values.allSatisfy { $0 == 4 }, "取不到图时仍持续截图")
+    let mixed = rounds { id, _ in id == "a" }
+    precondition(mixed.captures == ["a": 30, "b": 4, "c": 4] && mixed.last["a"] == 58)
+    let back = rounds { _, second in second >= 20 }
+    precondition(back.captures["a"] == 16 && back.last["a"] == 58, "恢复可截图后没有恢复刷新")
+    let flicker = rounds { _, second in second % 6 == 0 }
+    precondition(flicker.captures["a"] == 30, "偶尔取不到图不应降低频率")
+    print("PASS · 收起时取不到图的图标一分钟只试 \(never.rounds) 次，恢复后继续每 2 秒刷新，其他图标不受影响")
+
     print("PASS · Siri 专属 AX 动作、系统保留项、多模块菜单栏图标重排与去重")
   }
 }

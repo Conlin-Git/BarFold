@@ -8,6 +8,17 @@ private extension Boundaries {
     valid && !a.isEmpty && !b.isEmpty && !entry.isEmpty
       && a.maxX <= screenMinX && b.minX < screenMinX && b.maxX > screenMinX
   }
+  // The folded icons are on screen between the markers. A is wide and spans the left edge.
+  var opened: Bool {
+    valid && a.width > 100 && b.width < 100 && a.minX < screenMinX && b.minX >= screenMinX
+  }
+}
+extension Boundaries {
+  // Where an icon is while one of the markers is wide.
+  func zone(of item: Item) -> Zone {
+    opened ? zone(item.frame.midX)
+      : Interaction.collapsedZone(item.frame, left: a, screenMinX: screenMinX)
+  }
 }
 
 extension Layout {
@@ -18,14 +29,17 @@ extension Layout {
   }
 
   // The first launch sample may be a transient placement. Never turn a
-  // saved pin into a hidden rule just because the app restarted.
+  // saved pin into a hidden rule just because the app restarted. In strip mode a
+  // folded icon keeps its group as well, as it does in a full scan.
   mutating func registerCollapsed(
-    _ additions: [Item], before: Boundaries, after: Boundaries, knownPins: Set<String>? = nil
+    _ additions: [Item], before: Boundaries, after: Boundaries, knownPins: Set<String>? = nil,
+    keepFolded: Bool = false
   )
     -> [Item]
   {
     // A transitional marker or an icon overlapping a marker cannot prove a zone.
-    guard before.collapsed, after.collapsed, before.matches(after) else { return [] }
+    guard before.collapsed && after.collapsed || before.opened && after.opened,
+      before.matches(after) else { return [] }
     let confirmed = additions.filter { item in
       let frame = item.frame
       guard item.unique, !frame.isEmpty, abs(frame.midY - after.entry.midY) < 16,
@@ -36,11 +50,12 @@ extension Layout {
     }
     let established = !rules.isEmpty
     for item in confirmed {
-      let zone = Interaction.collapsedZone(item.frame, left: after.a, screenMinX: after.screenMinX)
+      let zone = after.zone(of: item)
       var rule = Rule(id: item.id, name: item.name, zone: zone)
       rule.isNew = established && zone == .hidden && item.canRestorePin
       if let i = rules.firstIndex(where: { $0.id == item.id }) {
-        rules[i].observe(item, in: zone, preservePin: knownPins?.contains(item.id) ?? true)
+        let preserve = keepFolded && rules[i].zone == .folded || knownPins?.contains(item.id) ?? true
+        rules[i].observe(item, in: zone, preservePin: preserve, keepFolded: keepFolded)
       } else {
         rules.append(rule)
       }
@@ -298,7 +313,7 @@ extension Coordinator {
     }
     let markers = Boundaries(a: frame(left), b: frame(right), entry: frame(trigger),
       screenMinX: display.frame.minX)
-    return markers.collapsed ? markers : nil
+    return markers.collapsed || heldOpen && markers.opened ? markers : nil
   }
 
   func stopMembership(clear: Bool = false) {
@@ -314,22 +329,28 @@ extension Coordinator {
     }
   }
 
+  // A section that a condition keeps open can be read as it is. An app with a pin
+  // may need a drag as well, so that one waits for the fold.
+  private var awaitedApps: [PendingApp] {
+    pendingApps.values.filter { !heldOpen || $0.pins.isEmpty }
+  }
   // A process can publish its extra seconds after launch. Retry only the
   // unresolved processes, and recheck the first result after AppKit settles.
   func refreshMembership() {
-    guard ax, !screenLocked, expandedBounds != nil, !pendingApps.isEmpty,
-      state == .closed || state == .floating else { return }
+    guard ax, !screenLocked, expandedBounds != nil, !awaitedApps.isEmpty,
+      state == .closed || state == .floating || heldOpen else { return }
     membershipJob?.cancel()
     membershipJob = Task { [weak self] in
       var sampled = Set<pid_t>()
       for wait in [700, 1800, 3500, 6000, 10000] {
         try? await Task.sleep(for: .milliseconds(wait))
-        guard let self, !Task.isCancelled, !screenLocked, ax, !pendingApps.isEmpty,
-          state == .closed || state == .floating else { return }
+        guard let self, !Task.isCancelled, !screenLocked, ax, !awaitedApps.isEmpty,
+          state == .closed || state == .floating || heldOpen else { return }
         guard let before = collapsedMarkers() else { continue }
         let fresh = await discovery.scan(
-          pendingApps.values.map(\.process), y: before.entry.midY, fresh: true)
-        guard !Task.isCancelled, !screenLocked, ax, state == .closed || state == .floating else { return }
+          awaitedApps.map(\.process), y: before.entry.midY, fresh: true)
+        guard !Task.isCancelled, !screenLocked, ax,
+          state == .closed || state == .floating || heldOpen else { return }
         guard AXIsProcessTrusted() else {
           updatePermissions(checkLogin: false)
           return
@@ -345,7 +366,7 @@ extension Coordinator {
           pendingApps[item.pid]?.pins.contains(item.id) == true ? item.id : nil
         })
         let confirmed = next.registerCollapsed(
-          candidates, before: before, after: after, knownPins: knownPins)
+          candidates, before: before, after: after, knownPins: knownPins, keepFolded: !ordinary)
         guard !confirmed.isEmpty else { continue }
         let ids = Set(confirmed.map(\.id))
         let updated = items.filter { !ids.contains($0.id) } + confirmed
@@ -356,7 +377,9 @@ extension Coordinator {
         }
         for item in confirmed {
           if knownPins.contains(item.id), pendingApps[item.pid]?.restores == true,
-            layout.rules.contains(where: { $0.id == item.id && $0.displacedTo != nil }) {
+            layout.rules.contains(where: {
+              $0.id == item.id && $0.zone == .pinned && $0.displacedTo != nil
+            }) {
             pendingPins[item.id] = item
           } else {
             pendingPins[item.id] = nil
@@ -367,17 +390,19 @@ extension Coordinator {
           announceNewIcons(Set(confirmed.filter { $0.pid == pid }.map(\.id)))
         }
         refreshVisibleStrip()
-        schedulePinRestore()
+        if !heldOpen { schedulePinRestore() }
       }
-      if !Task.isCancelled { self?.pendingApps.removeAll() }
+      guard let self, !Task.isCancelled else { return }
+      pendingApps = pendingApps.filter { heldOpen && !$0.value.pins.isEmpty }
     }
   }
   // Read every app behind the folded markers. Nothing moves on screen.
-  private func lookBehindFold() async -> (items: [Item], markers: Boundaries)? {
+  func lookBehindFold() async -> (items: [Item], markers: Boundaries)? {
     guard ax, !screenLocked, let before = collapsedMarkers() else { return nil }
     let found = await discovery.scan(ProcessInfoItem.running(), y: before.entry.midY)
     guard !Task.isCancelled, !screenLocked, ax, AXIsProcessTrusted(),
-      state == .closed || state == .floating, let after = collapsedMarkers(), before.matches(after)
+      state == .closed || state == .floating || heldOpen,
+      let after = collapsedMarkers(), before.matches(after)
     else { return nil }
     let live = Set(ProcessInfoItem.targets(found).map(\.pid))
     return (found.filter { live.contains($0.pid) }, after)
@@ -399,7 +424,7 @@ extension Coordinator {
       var next = layout
       let confirmed = next.registerCollapsed(
         result.items.filter { !known.contains($0.id) && pendingApps[$0.pid] == nil },
-        before: result.markers, after: result.markers)
+        before: result.markers, after: result.markers, keepFolded: !ordinary)
       guard !confirmed.isEmpty else { return }
       let ids = Set(confirmed.map(\.id))
       items = items.filter { !ids.contains($0.id) } + confirmed
@@ -411,21 +436,27 @@ extension Coordinator {
   }
   // Ordinary mode folds without a scan. Remember once which running apps really
   // were pinned, so moving one by hand is not mistaken for a relaunch later.
+  // The same look finds the folded icons whose apps can have an unread badge. It is
+  // repeated after a launch or a display change, at most once a minute.
   func rememberPins() {
-    guard ordinary, ax, !pinsRemembered, lookJob == nil,
-      layout.rules.contains(where: { $0.zone == .pinned }) else { return }
+    let pins = !pinsRemembered && layout.rules.contains { $0.zone == .pinned }
+    let badges = watchesBadges && !quiet && foldedStale
+      && foldedAt.map { ProcessInfo.processInfo.systemUptime - $0 > lookInterval } != false
+    guard ordinary, ax, lookJob == nil, pins || badges else { return }
     lookJob = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(700))
       guard !Task.isCancelled else { return }
       let result = await self?.lookBehindFold()
       guard let self, !Task.isCancelled else { return }
       lookJob = nil
-      guard let result, !pinsRemembered else { return }
+      foldedAt = ProcessInfo.processInfo.systemUptime
+      guard let result else { return }
+      foldedItems = result.items.filter { result.markers.zone(of: $0) == .folded }
+      foldedStale = false
+      startBadges()
+      guard pins, !pinsRemembered else { return }
       pinsRemembered = true
-      lastSeen += result.items.filter {
-        Interaction.collapsedZone(
-          $0.frame, left: result.markers.a, screenMinX: result.markers.screenMinX) == .pinned
-      }
+      lastSeen += result.items.filter { result.markers.zone(of: $0) == .pinned }
     }
   }
   func refreshVisibleStrip() {
@@ -498,14 +529,24 @@ extension Coordinator {
       // Quick glances use the cached icons without waking ScreenCaptureKit.
       try? await Task.sleep(for: .milliseconds(280))
       var unchanged = 0
+      var misses = CaptureMisses()
       while !Task.isCancelled, self?.screenLocked == false, self?.serial == ticket, self?.state == .floating {
         guard self?.panel?.occlusionState.contains(.visible) == true else {
           try? await Task.sleep(for: .seconds(2))
           continue
         }
+        let due = misses.due(ids)
+        guard !due.isEmpty else {
+          guard AXIsProcessTrusted() else {
+            self?.updatePermissions(checkLogin: false)
+            return
+          }
+          try? await Task.sleep(for: .seconds(2))
+          continue
+        }
         let fresh = await discovery.scan(
-          ProcessInfoItem.targets(targets), y: targets[0].frame.midY
-        ).filter { ids.contains($0.id) }
+          ProcessInfoItem.targets(targets.filter { due.contains($0.id) }), y: targets[0].frame.midY
+        ).filter { due.contains($0.id) }
         guard !Task.isCancelled, self?.serial == ticket else { return }
         let values = await Snapshots.collect(fresh, scale: scale, discovery: discovery)
         guard !Task.isCancelled, self?.serial == ticket, self?.state == .floating else { return }
@@ -513,6 +554,7 @@ extension Coordinator {
           self?.updatePermissions(checkLogin: false)
           return
         }
+        misses.record(Set(fresh.map(\.id)), captured: Set(values.keys))
         let changed = self?.applyStripImages(values, from: fresh, scale: scale) == true
         self?.dropStaleImages(fresh, renewed: Set(values.keys))
         let active = self?.stripHover == true || self?.persistent != true

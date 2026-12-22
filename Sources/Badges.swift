@@ -102,8 +102,11 @@ extension Coordinator {
   var watchesBadges: Bool { defaults.object(forKey: "unreadBadges") as? Bool ?? true }
   // The folded icons whose app can have a badge, by the identifier of that app.
   var badgeOwners: [String: String] {
-    let folded = Set(layout.rules.filter(\.inStrip).map(\.id))
-    let targets = items.filter { folded.contains($0.id) && !$0.bundle.hasPrefix("com.apple.") }
+    let folded = Set(layout.rules.filter(\.inStrip).map(\.id)), known = Set(items.map(\.id))
+    // Ordinary mode folds without a scan, so most of its icons are only in the second list.
+    let unlisted = ordinary ? foldedItems.filter { !known.contains($0.id) } : []
+    let targets = (items.filter { folded.contains($0.id) } + unlisted)
+      .filter { !$0.bundle.hasPrefix("com.apple.") }
     guard !targets.isEmpty else { return [:] }
     let apps = dockApps()
     return Dictionary(

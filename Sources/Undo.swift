@@ -30,7 +30,8 @@ struct LayoutUndo {
     }
   }
   enum Change {
-    case rows(Layout, imported: Bool, shortcut: Shortcut?)
+    // Regrouped are the groups the edit itself changed, without moving an icon.
+    case rows(Layout, imported: Bool, shortcut: Shortcut?, regrouped: [String: Zone] = [:])
     case moves([Move])
   }
   let title: String
@@ -72,7 +73,9 @@ struct LayoutUndo {
 extension Layout {
   // Put the rows back as they were. A running icon keeps the group it is really
   // in, because only a move in the menu bar can change that.
-  func undone(to before: Layout, live: Set<String>, imported: Bool) -> Layout {
+  func undone(
+    to before: Layout, live: Set<String>, imported: Bool, regrouped: [String: Zone] = [:]
+  ) -> Layout {
     let now = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
     let old = Set(before.rules.map(\.id))
     var next = self
@@ -81,6 +84,14 @@ extension Layout {
       before.rules.compactMap { rule in
         if var current = now[rule.id], live.contains(rule.id) || !imported {
           current.alias = rule.alias
+          // Not if the group changed again since, or the app has started meanwhile.
+          let running = live.contains(rule.id)
+          if regrouped[rule.id] == current.zone, current.displacedTo == nil,
+            !running || rule.displacedTo == current.zone
+          {
+            current.zone = rule.zone
+            current.displacedTo = running ? rule.displacedTo : nil
+          }
           return current
         }
         return rule.id.hasPrefix("session:") ? nil : rule
@@ -90,9 +101,14 @@ extension Layout {
 }
 
 extension Coordinator {
-  func recordRows(_ title: String, before: Layout, imported: Bool = false, shortcut: Shortcut? = nil) {
+  func recordRows(
+    _ title: String, before: Layout, imported: Bool = false, shortcut: Shortcut? = nil,
+    regrouped: [String: Zone] = [:]
+  ) {
     guard before != layout else { return }
-    push(LayoutUndo(title: title, change: .rows(before, imported: imported, shortcut: shortcut)))
+    push(LayoutUndo(
+      title: title,
+      change: .rows(before, imported: imported, shortcut: shortcut, regrouped: regrouped)))
   }
   // A batch moves one icon after another and is undone in one step.
   func recordMove(_ move: LayoutUndo.Move, to zone: Zone, batch: String?, chained: Bool) {
@@ -114,9 +130,10 @@ extension Coordinator {
   func undoLayout() {
     guard canUndoLayout, let entry = undoStack.popLast() else { return }
     switch entry.change {
-    case .rows(let before, let imported, let shortcut):
+    case .rows(let before, let imported, let shortcut, let regrouped):
       let live = Set(items.map(\.id))
-      let restored = layout.undone(to: before, live: live, imported: imported)
+      let restored = layout.undone(
+        to: before, live: live, imported: imported, regrouped: regrouped)
       let returned = Set(restored.rules.map(\.id)).subtracting(layout.rules.map(\.id))
       layout = restored
       if let shortcut, let id = returned.first { shortcuts.bind(id, shortcut) }

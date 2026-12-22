@@ -26,6 +26,7 @@
 "BarFold，有未读提醒" = "BarFold, unread items";
 "“%@”不提供此菜单动作，请直接点击原图标。" = "“%@” doesn't offer this menu action. Click its icon in the menu bar.";
 "“%@”位置已变化，请刷新图标。" = "“%@” has moved. Refresh the icons.";
+"“%@”对应 %lld 个图标：%@。请使用完整名称。" = "“%1$@” matches %2$lld icons: %3$@. Use the full name.";
 "“%@”将影响当前用户的所有应用。注销后重新登录可使设置生效，BarFold 不会自动重启其他应用。选择默认间隙可还原首次调整前的值。" = "“%@” affects every app of this user account. Log out and back in for it to take effect. BarFold doesn't restart other apps. Default spacing restores the values from before the first change.";
 "“%@”未响应菜单操作（%d），请点击原图标。" = "“%@” didn't respond to the menu action (%d). Click its icon in the menu bar.";
 "“%@”正在运行" = "“%@” is running";
@@ -96,6 +97,7 @@
 "启用：" = "Enabled: ";
 "图标" = "Icon";
 "图标不在主屏可操作范围内，请按住 ⌘ 手动拖动。" = "The icon is out of reach on the main display. Hold ⌘ and drag it by hand.";
+"图标位置已变化，正在重新识别，请稍后再试一次。" = "The icons have moved. BarFold is reading them again. Try again in a moment.";
 "图标或目标位置被刘海遮挡，请调整图标顺序或间隙。" = "The icon or its destination is behind the notch. Change the order or the spacing.";
 "圆点" = "Dot";
 "在 BarFold 的权限页点击辅助功能旁的“前往授权”。在系统设置中打开 BarFold 的开关。聚合模式会保留原图标，授权生效后自动识别分组。普通模式可手动分组。" = "On the Permissions page, click “Open Settings” next to Accessibility and turn BarFold on. Strip mode keeps the original icons until access is granted, then reads the groups. Inline mode works with manual grouping.";
@@ -123,7 +125,7 @@
 "导出布局…" = "Export…";
 "将 %lld 个图标移到%@区" = "Move %lld icons to %@";
 "将“%@”移到%@区" = "Move “%@” to %@";
-"将依次移动 %lld 个图标到隐藏区。请暂时不要移动鼠标。遇到无法确认的图标会立即停止，已完成的移动会保留。" = "%lld icons will be moved to Folded one after another. Leave the mouse alone meanwhile. BarFold stops at the first icon it can't verify and keeps the moves already made.";
+"将依次移动 %lld 个图标到隐藏区。请暂时不要移动鼠标。被刘海遮挡或不在主屏上的图标会跳过。移动被打断或无法确认时会停止，已完成的移动会保留。" = "%lld icons will be moved to Folded one after another. Leave the mouse alone meanwhile. Icons behind the notch or off the main display are skipped. BarFold stops if a move is interrupted or can't be verified, and keeps the moves already made.";
 "将替换当前的图标顺序、名称、文件夹、配置、自动化、快捷键和显示设置。当前设置会先另存为 before-restore.json。需要移动的图标会再次询问。" = "This replaces the current icon order, names, folders, profiles, rules, shortcuts and display settings. The current setup is saved as before-restore.json first. BarFold asks again before moving icons.";
 "小间隙" = "Small";
 "屏幕与系统音频录制" = "Screen & System Audio Recording";
@@ -133,6 +135,7 @@
 "工作日" = "Workdays";
 "工具条已锁定，再次点击锁形按钮即可解锁。" = "The strip is locked. Click the lock again to unlock it.";
 "工具条每行图标" = "Icons per strip row";
+"已中断：%@。请稍后重试。" = "Interrupted: %@. Please try again later.";
 "已允许 · 查看" = "Allowed · View";
 "已切换到“%@”。" = "Switched to “%@”.";
 "已切换到“%@”，%lld 个图标没有移动。" = "Switched to “%1$@”, but %2$lld icons weren't moved. ";

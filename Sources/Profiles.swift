@@ -134,6 +134,18 @@ extension Layout {
     rules = ordered + rules.filter { current[$0.id] != nil }
     folders = other.folders
   }
+  // A displaced icon can already be where the user wants it now. There is nothing to
+  // drag, but its rule still names the old group. Returns the icons this settled.
+  mutating func settle(_ zones: [String: Zone]) -> Set<String> {
+    var settled = Set<String>()
+    for index in rules.indices {
+      guard let place = rules[index].displacedTo, zones[rules[index].id] == place else { continue }
+      rules[index].zone = place
+      rules[index].displacedTo = nil
+      settled.insert(rules[index].id)
+    }
+    return settled
+  }
 }
 
 extension Coordinator {
@@ -204,27 +216,34 @@ extension Coordinator {
     let lines = moves.prefix(limit).map { "\($0.name) → \($0.zone.title)" }
     return (lines + (moves.count > limit ? ["…"] : [])).joined(separator: "\n")
   }
-  func applyProfile(_ id: UUID) {
+  // Settled means that every icon was just seen in its group already.
+  func applyProfile(_ id: UUID, settled: Bool = false) {
     guard let profile = automation.profiles.first(where: { $0.id == id }) else { return }
     guard supported, !moving, !busy, !menuOpen, state != .paused, !entryObstructed, !screenLocked else {
       presentHint(self)(L("BarFold 正忙，请稍后再切换配置。"))
       return
     }
     updateAutomation { $0.active = id }
+    let locked = persistent
     profile.settings.write(to: defaults)
     if ordinary != profile.settings.normal { selectMode(normal: profile.settings.normal) }
     updateSymbol()
     syncShortcuts()
     let before = layout
+    settle(profile.layout.zones)
     // Before the first scan nothing is known to be offline.
     layout.adopt(
       profile.layout, live: Set(items.isEmpty ? before.rules.map(\.id) : items.map(\.id)))
-    recordRows(L("切换到“\(profile.name)”的顺序"), before: before)
+    let groups = before.zones
+    recordRows(
+      L("切换到“\(profile.name)”的顺序"), before: before,
+      regrouped: layout.zones.filter { groups[$0.key] != nil && groups[$0.key] != $0.value })
     save()
     refreshVisibleStrip()
     schedulePointerCheck()
-    guard ax, items.isEmpty || pendingMoves(profile) > 0 else {
+    guard ax, !settled, items.isEmpty || pendingMoves(profile) > 0 else {
       if state == .expanded && !layoutSession { collapse() }
+      if persistent && !locked && state == .closed { reveal(hover: true) }
       presentHint(self)(L("已切换到“\(profile.name)”。"))
       return
     }
@@ -244,7 +263,9 @@ extension Coordinator {
   func requestMoves(_ request: MoveRequest) {
     guard supported, ax, state != .paused, !moving, !entryObstructed, !screenLocked else { return }
     // The layout page already shows verified positions, and every step checks again.
-    if layoutSession && layoutReady && !busy && !items.isEmpty && actualBounds() != nil {
+    if layoutSession && layoutReady && !busy && !items.isEmpty,
+      let now = actualBounds(), expandedBounds?.matches(now) == true
+    {
       moveRequest = request
       startMoves()
       return
@@ -261,7 +282,7 @@ extension Coordinator {
     }
     let name = layout.title(first)
     let title = targets.count == 1
-      ? L("将“\(name)”移到\(zone.title)区") : "将 \(targets.count) 个图标移到\(zone.title)区"
+      ? L("将“\(name)”移到\(zone.title)区") : L("将 \(targets.count) 个图标移到\(zone.title)区")
     let inLayout = layoutSession
     if !inLayout { presentHint(self)(L("正在移动图标，请暂时不要移动鼠标。")) }
     requestMoves(
@@ -277,6 +298,7 @@ extension Coordinator {
       finishMoves()
       return
     }
+    settle(request.zones)
     // Plan again after every move. One icon out of reach must not stop the others.
     for step in MoveStep.plan(request.zones, items: items, bounds: markers)
     where moveRequest?.skipped.contains(step.id) == false {
@@ -287,11 +309,25 @@ extension Coordinator {
     }
     finishMoves()
   }
+  private func settle(_ zones: [String: Zone]) {
+    let settled = layout.settle(zones)
+    guard !settled.isEmpty else { return }
+    for id in settled { pendingPins[id] = nil }
+    save()
+  }
   static var unreachable: String { L("被刘海遮挡或不在主屏上的图标无法自动移动，请先减少图标或减小间隙。") }
   static func remaining(_ result: MoveRequest.Result) -> String {
     result.unreachable > 0
       ? L("还有 \(result.left) 个图标没有移动。") + unreachable
       : L("还有 \(result.left) 个图标没有移动，请在菜单栏布局中重试。")
+  }
+  // A move asked for outside the layout page unfolded the bar only for its duration.
+  var foldsAfterMoves: Bool { closeWhenFinished || moveRequest != nil && !layoutSession }
+  // A display change, sleep or lost markers ended the request before it was done.
+  func dropMoves() {
+    guard let request = moveRequest else { return }
+    moveRequest = nil
+    presentHint(self)(L("已中断：\(request.title)。请稍后重试。"))
   }
   func finishMoves() {
     guard let request = moveRequest else { return }
@@ -306,16 +342,54 @@ extension Coordinator {
 
   // An automatic switch must not take the pointer from someone who is working.
   func proposeProfile(_ id: UUID) {
+    proposeJob?.cancel()
+    proposeJob = nil
     guard let profile = automation.profiles.first(where: { $0.id == id }), state != .paused else { return }
-    let moves = moveList(profile)
-    if moves.isEmpty && !items.isEmpty {
-      applyProfile(id)
+    guard items.isEmpty, ax else {
+      offerProfile(profile, moves: items.isEmpty ? nil : moveList(profile))
+      return
+    }
+    // No icon is known right after a display change, or in ordinary mode.
+    proposeJob = Task { [weak self] in
+      let moves = await self?.movesOnceKnown(profile)
+      guard let self, !Task.isCancelled else { return }
+      proposeJob = nil
+      guard automation.profiles.contains(profile), automation.active != id, state != .paused,
+        !quiet, !screenLocked else { return }
+      offerProfile(profile, moves: moves ?? nil)
+    }
+  }
+  // Wait for the scan that is under way, or look behind the fold. Nothing unfolds for
+  // this. Nil means that neither could tell.
+  private func movesOnceKnown(_ profile: Profile) async -> [(name: String, zone: Zone)]? {
+    var looks = 0
+    for _ in 0..<20 {
+      if !items.isEmpty && !busy && !foldAfterScan { return moveList(profile) }
+      if ordinary, state == .closed || heldOpen, !moving, looks < 4 {
+        looks += 1
+        if let result = await lookBehindFold() {
+          let zones = profile.layout.zones
+          return result.items.compactMap { item in
+            guard item.movable, item.unique, let wanted = zones[item.id],
+              result.markers.zone(of: item) != wanted else { return nil }
+            return (layout.title(item), wanted)
+          }
+        }
+      }
+      do { try await Task.sleep(for: .milliseconds(500)) } catch { return nil }
+    }
+    return nil
+  }
+  private func offerProfile(_ profile: Profile, moves: [(name: String, zone: Zone)]?) {
+    let id = profile.id
+    if let moves, moves.isEmpty {
+      applyProfile(id, settled: true)
       return
     }
     let title = L("切换到“\(profile.name)”？")
-    let detail = items.isEmpty
-      ? L("切换时可能需要移动图标，请暂时不要移动鼠标。")
-      : L("需要移动 \(moves.count) 个图标，请暂时不要移动鼠标。\n") + Self.summary(moves, limit: 4)
+    let detail = moves.map {
+      L("需要移动 \($0.count) 个图标，请暂时不要移动鼠标。\n") + Self.summary($0, limit: 4)
+    } ?? L("切换时可能需要移动图标，请暂时不要移动鼠标。")
     showPrompt(title, detail) { [weak self] in self?.applyProfile(id) }
   }
   func showPrompt(

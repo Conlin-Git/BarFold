@@ -160,7 +160,7 @@ struct Preferences: View {
                 let open =
                   model.state == .floating || model.state == .normal || model.state == .interacting
                 let expanded = model.state == .expanded
-                toolbarButton(open ? "隐藏" : L("显示"), symbol: open ? "eye.slash" : "eye") {
+                toolbarButton(open ? L("隐藏") : L("显示"), symbol: open ? "eye.slash" : "eye") {
                   model.performToolbarAction(.preview)
                 }
                 .onGeometryChange(for: CGRect.self) {
@@ -178,7 +178,7 @@ struct Preferences: View {
                 }
                 .disabled(model.busy || model.moving)
               }
-              toolbarButton("更多设置", symbol: "ellipsis.circle") { extras.toggle() }
+              toolbarButton(L("更多设置"), symbol: "ellipsis.circle") { extras.toggle() }
                 .popover(isPresented: $extras, arrowEdge: .bottom) { ExtraOptions(model: model) }
             }.frame(width: 612, height: 25).padding(.top, 10)
           }

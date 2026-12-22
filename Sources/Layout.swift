@@ -52,7 +52,7 @@ struct Item: Identifiable, Sendable, Equatable {
       "audiovideo": L("音视频控制"), "siri": "Siri", "bluetooth": L("蓝牙"), "sound": L("声音"),
       "display": L("显示器"), "focusmode": L("专注模式"), "screenmirroring": L("屏幕镜像"),
       "nowplaying": L("正在播放"), "airdrop": L("隔空投送"), "timemachine": L("时间机器"),
-      "spotlight": L("聚焦"), "user": L("快速用户切换"), "vpn": "VPN", "accessibility": "辅助功能",
+      "spotlight": L("聚焦"), "user": L("快速用户切换"), "vpn": "VPN", "accessibility": L("辅助功能"),
     ]
     return names[identifier.lowercased().components(separatedBy: ".").last ?? ""] ?? fallback
   }
