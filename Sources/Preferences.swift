@@ -469,6 +469,7 @@ private struct GeneralSettings: View {
       ZStack(alignment: .topLeading) {
         panel(210)
         Toggle("开机自启动", isOn: Binding(get: { model.login }, set: model.setLogin))
+          .disabled(OtohaBridge.hosted)
           .toggleStyle(.checkbox).offset(x: 186, y: 30)
         caption("模式选择", y: 78)
         SettingsRadios(titles: ["聚合模式", "普通模式"], spacing: 31, selection: normal ? 1 : 0) { index in

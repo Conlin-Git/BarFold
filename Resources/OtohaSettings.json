@@ -1,0 +1,103 @@
+{
+  "schema": 1,
+  "pages": [
+    {
+      "title": "通用",
+      "sections": [
+        {
+          "title": "收纳方式",
+          "rows": [
+            {"type": "segment", "key": "normal", "label": "模式", "note": "聚合模式把图标收进工具条，需要辅助功能权限", "default": false, "options": [{"value": false, "title": "聚合模式"}, {"value": true, "title": "普通模式"}]},
+            {"type": "choice", "key": "trigger", "label": "展开工具条", "default": "点击 BarFold 菜单栏图标", "options": [{"value": "点击 BarFold 菜单栏图标", "title": "点击 BarFold 菜单栏图标"}, {"value": "点击系统菜单栏空白处", "title": "点击系统菜单栏空白处"}, {"value": "光标进入系统菜单栏空白处停留 0.5 秒", "title": "光标进入系统菜单栏空白处停留 0.5 秒"}], "enabledWhen": [{"key": "normal", "not": true}]},
+            {"type": "toggle", "key": "scrollReveal", "label": "在菜单栏空白处滚动展开", "note": "向下滚动展开，向上滚动收起", "default": false}
+          ]
+        },
+        {
+          "title": "自动收起",
+          "rows": [
+            {"type": "toggle", "key": "autoRehide", "label": "操作图标后自动收起", "note": "关闭后点击 BarFold 图标手动收起", "default": true, "enabledWhen": [{"key": "normal", "not": true}]},
+            {"type": "slider", "key": "delay", "label": "收起延迟", "default": 15, "min": 2, "max": 60, "step": 1, "unit": "秒", "enabledWhen": [{"key": "normal", "not": true}, {"key": "autoRehide"}]},
+            {"type": "toggle", "key": "foldOnSwitch", "label": "切换到其他应用时收起", "default": false}
+          ]
+        },
+        {
+          "title": "提醒",
+          "rows": [
+            {"type": "toggle", "key": "unreadBadges", "label": "收起的应用有未读时提醒", "note": "入口显示红点，工具条显示数字，只对出现在程序坞中的应用有效", "default": true}
+          ]
+        }
+      ]
+    },
+    {
+      "title": "外观",
+      "sections": [
+        {
+          "title": "工具条",
+          "rows": [
+            {"type": "toggle", "key": "keepStrip", "label": "始终显示工具条", "default": false, "enabledWhen": [{"key": "normal", "not": true}]},
+            {"type": "segment", "key": "gap", "label": "图标间距", "default": 4, "options": [{"value": 0, "title": "紧凑"}, {"value": 4, "title": "标准"}, {"value": 10, "title": "宽松"}], "enabledWhen": [{"key": "normal", "not": true}]},
+            {"type": "choice", "key": "stripColumns", "label": "每行图标", "default": 0, "options": [{"value": 0, "title": "不换行"}, {"value": 4, "title": "4"}, {"value": 6, "title": "6"}, {"value": 8, "title": "8"}, {"value": 10, "title": "10"}, {"value": 12, "title": "12"}], "enabledWhen": [{"key": "normal", "not": true}]},
+            {"type": "toggle", "key": "glassStrip", "label": "毛玻璃效果", "default": false, "enabledWhen": [{"key": "normal", "not": true}]}
+          ]
+        },
+        {
+          "title": "BarFold 图标",
+          "rows": [
+            {"type": "choice", "key": "symbol", "label": "菜单栏图标", "default": "macwindow", "options": [{"value": "macwindow", "title": "窗口"}, {"value": "ellipsis", "title": "省略号"}, {"value": "circle.fill", "title": "圆点"}, {"value": "capsule.lefthalf.filled", "title": "胶囊"}, {"value": "cube", "title": "方块"}, {"value": "leaf.fill", "title": "叶子"}, {"value": "flame.fill", "title": "火焰"}, {"value": "heart.fill", "title": "爱心"}, {"value": "chevron.down", "title": "向下箭头"}, {"value": "rectangle.compress.vertical", "title": "折叠"}, {"value": "square.stack.3d.up", "title": "叠放"}, {"value": "transparent", "title": "透明图标"}], "enabledWhen": [{"key": "normal", "not": true}]},
+            {"type": "action", "id": "customIcon", "label": "自定义图标", "note": "黑白图标随菜单栏变色，彩色图片保留原色", "button": "选择图片…", "enabledWhen": [{"key": "normal", "not": true}]},
+            {"type": "toggle", "key": "normalLeftMenu", "label": "普通模式左键点击图标显示菜单", "default": false, "enabledWhen": [{"key": "normal"}]}
+          ]
+        }
+      ]
+    },
+    {
+      "title": "布局",
+      "sections": [
+        {
+          "title": "图标",
+          "note": "布局需要实时读取菜单栏，在 BarFold 窗口中完成。",
+          "rows": [
+            {"type": "action", "id": "layout", "label": "菜单栏布局", "note": "拖动图标，决定常驻、收纳还是始终隐藏", "button": "打开…"},
+            {"type": "toggle", "key": "showItemNames", "label": "布局中显示应用名称", "default": true},
+            {"type": "action", "id": "refresh", "label": "重新识别图标", "button": "刷新"},
+            {"type": "action", "id": "spacing", "label": "菜单栏图标间隙", "note": "对整个系统生效，注销后重新登录才完全应用", "button": "调整…"}
+          ]
+        },
+        {
+          "title": "更多",
+          "rows": [
+            {"type": "action", "id": "automation", "label": "配置与自动化", "note": "保存多套布局，按时间、应用或会议自动切换", "button": "打开…"},
+            {"type": "action", "id": "learning", "label": "学习教程", "button": "打开…"}
+          ]
+        }
+      ]
+    },
+    {
+      "title": "快捷键",
+      "sections": [
+        {
+          "title": "全局快捷键",
+          "rows": [
+            {"type": "shortcut", "id": "global", "label": "显示或隐藏图标"},
+            {"type": "shortcut", "id": "search", "label": "搜索图标", "note": "输入名称、拼音或首字母直接打开图标的菜单，仅适用于聚合模式", "enabledWhen": [{"key": "normal", "not": true}]},
+            {"type": "shortcut", "id": "quiet", "label": "静默模式", "note": "演示或共享屏幕时收起全部图标，悬停、滚动和自动化都不会展开"},
+            {"type": "status", "id": "shortcuts", "label": "点按右侧按钮后按下新的组合键，需包含 ⌘、⌃ 或 ⌥。按 Esc 取消，按 Delete 清除。"}
+          ]
+        }
+      ]
+    },
+    {
+      "title": "权限",
+      "sections": [
+        {
+          "title": "权限",
+          "note": "如果开关已打开但仍未生效，请在系统设置中移除旧条目，再重新允许 BarFold。如系统提示重新打开，请退出 BarFold 再从音羽打开。",
+          "rows": [
+            {"type": "permission", "id": "accessibility", "label": "辅助功能", "note": "用于识别图标、打开菜单和调整排列"},
+            {"type": "permission", "id": "screen", "label": "屏幕与系统音频录制", "note": "用于获取图标快照，快照只留在内存中，不录音"}
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -12,6 +12,10 @@ import SwiftUI
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }
+    if CommandLine.arguments.contains("--hosted") {
+      try await HostedTests.run()
+      return
+    }
     if CommandLine.arguments.contains("--features") {
       try await FeatureTests.run(root)
       return
@@ -23,6 +27,7 @@ import SwiftUI
     await StripTests.run()
     try await StateTests.run(root)
     try await FeatureTests.run(root)
+    try await HostedTests.run()
     await settings(rounds: CommandLine.arguments.contains("--stress") ? 50 : 4)
     try await updates(root)
   }

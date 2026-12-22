@@ -16,7 +16,7 @@ out="$PWD/${out//VERSION/$version}"
 mkdir -p "$out" Build/cache
 stage=$(mktemp -d "$PWD/Build/stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-shasum -a 256 "$plist" Sources/*.swift Resources/*.lproj/*.strings Tools/{Icon.swift,build.sh,bootstrap.sh} scripts/release.conf > "$stage/build-inputs.sha256"
+shasum -a 256 "$plist" Sources/*.swift Resources/*.lproj/*.strings Resources/OtohaSettings.json Tools/{Icon.swift,build.sh,bootstrap.sh} scripts/release.conf > "$stage/build-inputs.sha256"
 staged_app="$stage/$name.app"
 c="$staged_app/Contents"
 mkdir -p "$c"/{Frameworks,Resources,MacOS}

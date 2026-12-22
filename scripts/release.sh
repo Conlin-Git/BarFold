@@ -43,7 +43,7 @@ if [[ "$action" == publish ]]; then
         flags+=(--verify-tag)
     fi
     # 打包后可以提交及推送，但参与构建的源码必须保持不变。
-    shasum -a 256 "$plist" Sources/*.swift Resources/*.lproj/*.strings Tools/{Icon.swift,build.sh,bootstrap.sh} scripts/release.conf |
+    shasum -a 256 "$plist" Sources/*.swift Resources/*.lproj/*.strings Resources/OtohaSettings.json Tools/{Icon.swift,build.sh,bootstrap.sh} scripts/release.conf |
         cmp - "$out/build-inputs.sha256" || fail '构建输入已变化，请重新打包。'
 else
     notes=""

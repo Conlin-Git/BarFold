@@ -330,7 +330,10 @@ extension Coordinator {
     if changed { defaults.set(normal, forKey: "normal") }
     // A selected radio can be pressed again after granting access in Settings.
     updatePermissions(checkLogin: false)
-    guard changed else { return }
+    if changed { modeChanged() }
+  }
+  // The new mode is stored already. Otoha writes it without going through selectMode.
+  func modeChanged() {
     closeSearch()
     updateSymbol()
     syncShortcuts()
@@ -350,6 +353,9 @@ extension Coordinator {
   func setPinned(_ enabled: Bool) {
     guard !ordinary, ax, enabled != persistent else { return }
     defaults.set(enabled, forKey: "keepStrip")
+    pinnedChanged()
+  }
+  func pinnedChanged() {
     if persistent && state == .closed {
       reveal(hover: true)
     } else if persistent && state == .expanded && !layoutSession {
@@ -359,7 +365,7 @@ extension Coordinator {
       outsideSince = nil
     }
     schedulePointerCheck()
-    if enabled && !defaults.bool(forKey: "skipPinHint") {
+    if defaults.bool(forKey: "keepStrip") && !defaults.bool(forKey: "skipPinHint") {
       showHint(L("工具条已锁定，再次点击锁形按钮即可解锁。"))
       defaults.set(true, forKey: "skipPinHint")
     }

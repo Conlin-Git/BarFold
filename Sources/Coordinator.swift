@@ -247,6 +247,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
 
   var shortcuts = ShortcutHub()
+  // Otoha is waiting for a key combination. Ours must not swallow it.
+  var recordingInOtoha = false
   @Published var selection = Set<String>()
   var selectionAnchor: String?
   @Published var spacing = IconSpacing.current
@@ -284,7 +286,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     defaults.set(timeout, forKey: "delay")
     updates.prepare = { [weak self] in self?.expand() }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.updates.start() }
+    if !OtohaBridge.hosted {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.updates.start() }
+    }
     if FileManager.default.fileExists(atPath: storage.path)
       || FileManager.default.fileExists(atPath: storage.appendingPathExtension("bak").path)
     {
@@ -357,6 +361,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       MainActor.assumeIsolated { self?.tick() }
     }
     schedulePointerCheck()
+    if OtohaBridge.hosted { startHosted() }
     let first = !defaults.bool(forKey: "welcomed")
     if first || defaults.bool(forKey: "pending") || !message.isEmpty {
       resumeAfterGrant = first && aggregationPending && !defaults.bool(forKey: "pending")
@@ -368,11 +373,19 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       defaults.set(true, forKey: "welcomed")
       // Defer the initial window presentation by one runloop turn so AppKit
       // finishes launch setup before switching activation policy and laying out SwiftUI.
-      DispatchQueue.main.async { [weak self] in
-        self?.show(0)
+      if !OtohaBridge.hosted {
+        DispatchQueue.main.async { [weak self] in
+          self?.show(0)
+        }
+      } else if OtohaBridge.launch() == .background {
+        // Otoha started this quietly. Introduce the app the next time it is opened.
+        if first { defaults.set(false, forKey: "welcomed") }
+      } else {
+        DispatchQueue.main.async { [weak self] in self?.hostedSettings() }
       }
-    } else if supported && state != .paused {
-      rescanSoon(close: true)
+    } else {
+      if supported && state != .paused { rescanSoon(close: true) }
+      if OtohaBridge.hosted { DispatchQueue.main.async { [weak self] in self?.presentHosted() } }
     }
   }
   private func make(_ id: String, _ name: String, _ symbol: String, _ action: Selector)
@@ -438,6 +451,10 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
+    if OtohaBridge.hosted {
+      openMenu(fromOtoha: true)
+      return false
+    }
     if let window, window.isVisible || window.isMiniaturized {
       if window.isMiniaturized { window.deminiaturize(nil) }
       window.makeKeyAndOrderFront(nil)
@@ -1325,7 +1342,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   func show(_ tab: Int) {
     // Only the settings window owns a Dock presence. A floating strip is an accessory.
-    let becameRegular = NSApp.activationPolicy() != .regular
+    // Opened from Otoha, a Dock icon and another menu bar would only flash past.
+    let becameRegular = !OtohaBridge.hosted && NSApp.activationPolicy() != .regular
     if becameRegular { NSApp.setActivationPolicy(.regular) }
     navigate(tab)
     if window == nil {
@@ -1355,7 +1373,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if window?.isMiniaturized == true { window?.deminiaturize(nil) }
     window?.makeKeyAndOrderFront(nil)
     schedulePositionCheck()
-    if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+    if #available(macOS 14, *), !OtohaBridge.hosted {
+      NSApp.activate()
+    } else {
+      NSApp.activate(ignoringOtherApps: true)
+    }
     if becameRegular {
       DispatchQueue.main.async { [weak self] in
         guard let self, let window = self.window, window.isVisible else { return }
@@ -1417,7 +1439,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     default: collapse()
     }
   }
-  func openMenu(fromStrip: Bool = false) {
+  func openMenu(fromStrip: Bool = false, fromOtoha: Bool = false) {
     guard !menuOpen else { return }
     menuOpen = true
     defer {
@@ -1435,8 +1457,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       let row = (target ?? menu).addItem(withTitle: title, action: action, keyEquivalent: key)
       row.target = self
     }
-    entry.button?.highlight(true)
-    defer { entry.button?.highlight(false) }
+    if !fromOtoha { entry.button?.highlight(true) }
+    defer { if !fromOtoha { entry.button?.highlight(false) } }
+    if fromOtoha && supported { add("展开或收起图标", #selector(revealMenu)) }
     add("偏好设置", #selector(settings), ",")
     if supported {
       let more = menu.addItem(withTitle: "菜单栏管理", action: nil, keyEquivalent: "")
@@ -1481,7 +1504,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     menu.addItem(.separator())
     add("问题反馈", #selector(feedback))
-    add(updates.available.map { "有新版本 " + $0 + "…" } ?? "检查更新…", #selector(updateMenu))
+    if !OtohaBridge.hosted {
+      add(updates.available.map { "有新版本 " + $0 + "…" } ?? "检查更新…", #selector(updateMenu))
+    }
     menu.addItem(.separator())
     add("退出 BarFold", #selector(quit), "q")
     if fromStrip, let view = panel?.contentView {
@@ -1490,6 +1515,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         at: NSPoint(
           x: view.bounds.maxX - 36,
           y: view.isFlipped ? view.bounds.maxY : 0), in: view)
+    } else if fromOtoha {
+      menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     } else if let button = entry.button {
       menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 3), in: button)
     }
@@ -1516,6 +1543,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
   }
   @objc private func all() { expand() }
+  @objc private func revealMenu() { DispatchQueue.main.async { self.useShortcut("global") } }
   @objc private func pauseMenu() { pause() }
   // The entry menu is still closing here, and it would take the key window back.
   @objc private func quietMenu() { DispatchQueue.main.async { self.setQuiet(!self.quiet) } }

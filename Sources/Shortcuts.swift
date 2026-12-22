@@ -340,7 +340,7 @@ private final class RecordButton: NSButton {
 extension Coordinator {
   func syncShortcuts() {
     var targets = Set<String>()
-    if supported && state != .paused && !entryObstructed && !aggregationPending {
+    if supported && !recordingInOtoha && state != .paused && !entryObstructed && !aggregationPending {
       targets.formUnion(["global", "quiet"])
       targets.formUnion(automation.profiles.map(\.shortcutID))
       if !ordinary {

@@ -152,4 +152,6 @@ scripts/release.sh publish Notes.md
 - Sources/UpdateService.swift 管理 GitHub、本地目录和 Sparkle 更新。
 - [技术方案](技术方案.md) 说明当前实现，[交互原型](原型.html) 保留早期演示。
 
-音羽 2.1.0 起由宿主统一更新私有副本。发布时需在同级目录准备 Misaka 仓库及匹配的适配补丁，或用 OTOHA_PROJECT 指定仓库路径。Otoha- 开头的签名附件仅供音羽使用。
+音羽 2.1.0 起由宿主统一更新私有副本。托管版与独立版使用同一份程序，由 `scripts/hosted.sh` 加上音羽标记和设置清单后重新签名，打包时不需要音羽仓库。Otoha- 开头的签名附件仅供音羽使用。
+
+音羽按 [OtohaSettings.json](Resources/OtohaSettings.json) 在自己的窗口里显示设置，托管时的行为见 [Hosted.swift](Sources/Hosted.swift)。新增或修改偏好设置时同步改清单，测试会核对键、选项和默认值。字段说明见 MacRelease 的 README。
