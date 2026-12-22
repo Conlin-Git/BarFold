@@ -97,7 +97,9 @@ struct LearningSheet: View {
           "聚合模式会在菜单关闭后按设定的延迟收起图标。若在“更多设置”关闭了“操作图标后自动收起”，或应用没有报告菜单状态，点 BarFold 入口可手动收起。")
         instruction("透明图标如何恢复？", "重新打开 BarFold，进入通用设置。在聚合模式的菜单栏图标下拉框中选择可见图标。")
       case .permissions:
-        instruction("1. 允许显示菜单栏入口", "在系统设置中打开“菜单栏”，确保 BarFold 的显示开关已打开。")
+        instruction(
+          "1. 允许显示菜单栏入口",
+          Coordinator.entryAdvice("在系统设置中打开“菜单栏”，确保 BarFold 的显示开关已打开。"))
         instruction(
           "2. 启用辅助功能", "在 BarFold 的权限页点击辅助功能旁的“前往授权”。在系统设置中打开 BarFold 的开关。聚合模式会保留原图标，授权生效后自动识别分组。普通模式可手动分组。")
         instruction("3. 选择是否启用屏幕录制", "需要菜单栏图标的实时外观时，在权限页打开“屏幕与系统音频录制”，允许 BarFold 访问。未授权时将尽量使用应用图标。")

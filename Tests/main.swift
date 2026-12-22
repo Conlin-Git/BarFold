@@ -268,6 +268,15 @@ precondition(
 precondition(Layout.reusableIcons(previous: cacheItems, current: []).isEmpty)
 print("PASS · 保留常驻和收纳图标，排除退出、重启和身份不明确的项目")
 
+for minX in [-1728.0, 0, 1920] {
+  let display = CGRect(x: minX, y: 0, width: 1728, height: 1117)
+  let open = CGRect(x: minX + 900, y: 0, width: 24, height: 24)
+  precondition(Interaction.unfolded(open, on: display))
+  precondition(!Interaction.unfolded(open.offsetBy(dx: -1100, dy: 0), on: display))
+  precondition(!Interaction.unfolded(open.offsetBy(dx: 1100, dy: 0), on: display))
+}
+print("PASS · 左侧、主屏和右侧显示器按各自边界判断图标是否已展开")
+
 for origin in [-1920.0, 0.0, 1728.0] {
   let bar = CGRect(x: origin, y: -300, width: 1920, height: 33)
   let menu = Interaction.titleRegion(on: bar, menuWidth: 460)

@@ -93,12 +93,16 @@ struct Rule: Identifiable, Codable, Equatable, Sendable {
   // A newly created extra can be to the left of A even though the user
   // pinned it. Only the preference crosses process and file boundaries.
   var displacedTo: Zone?
+  // The system adds new icons on the far left, inside the always-hidden zone.
+  // Offer such an icon in the strip until the user has seen it in the layout.
+  var isNew = false
   enum CodingKeys: String, CodingKey { case id, name, zone }
   var physicalZone: Zone { displacedTo ?? zone }
-  var inStrip: Bool { zone == .folded || displacedTo != nil }
+  var inStrip: Bool { zone == .folded || displacedTo != nil || isNew }
 
   mutating func observe(_ item: Item, in physical: Zone, preservePin: Bool) {
     name = item.name
+    if physical != .hidden { isNew = false }
     if preservePin && zone == .pinned && physical != .pinned && item.canRestorePin {
       displacedTo = physical
     } else {
@@ -122,6 +126,11 @@ struct Layout: Codable, Equatable, Sendable {
     guard !bundle.hasPrefix("com.apple.") else { return [] }
     return Set(rules.filter { $0.zone == .pinned && $0.id.hasPrefix(bundle + "#") }.map(\.id))
   }
+  // Everything is unknown before the first scan, so nothing counts as new then.
+  func isUnknown(_ bundle: String) -> Bool {
+    !rules.isEmpty && !bundle.hasPrefix("com.apple.")
+      && !rules.contains { $0.id.hasPrefix(bundle + "#") }
+  }
   // A stable name can be reused by a relaunched process. Never carry a cached
   // image across a PID change or infer the identity of an indexed session item.
   static func reusableIcons(previous: [Item], current: [Item]) -> Set<String> {
@@ -139,6 +148,7 @@ struct Layout: Codable, Equatable, Sendable {
     let live = Set(items.map(\.id))
     let sameOwner = Self.reusableIcons(previous: previous ?? [], current: items)
     rules.removeAll { $0.id.hasPrefix("session:") && !live.contains($0.id) }
+    let established = previous != nil && !rules.isEmpty
     var indices = Dictionary(uniqueKeysWithValues: rules.indices.map { (rules[$0].id, $0) })
     for item in items.sorted(by: { $0.frame.minX < $1.frame.minX }) {
       let physical = bounds.zone(item.frame.midX)
@@ -150,7 +160,9 @@ struct Layout: Codable, Equatable, Sendable {
         rules[i].observe(item, in: physical, preservePin: preserve)
       } else {
         indices[item.id] = rules.count
-        rules.append(Rule(id: item.id, name: item.name, zone: physical))
+        var rule = Rule(id: item.id, name: item.name, zone: physical)
+        rule.isNew = established && physical == .hidden && item.canRestorePin
+        rules.append(rule)
       }
     }
   }
@@ -182,7 +194,10 @@ struct Layout: Codable, Equatable, Sendable {
   var persisted: Self {
     var saved = self
     saved.rules.removeAll { $0.id.hasPrefix("session:") }
-    for index in saved.rules.indices { saved.rules[index].displacedTo = nil }
+    for index in saved.rules.indices {
+      saved.rules[index].displacedTo = nil
+      saved.rules[index].isNew = false
+    }
     return saved
   }
   func save(_ url: URL) throws {

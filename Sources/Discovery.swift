@@ -28,6 +28,13 @@ struct ProcessInfoItem: Sendable {
     }
   }
 
+  // Launched outside LaunchServices, an app has no launch date.
+  @MainActor var startedRecently: Bool {
+    guard !bundle.hasPrefix("com.apple."),
+      let app = NSRunningApplication(processIdentifier: pid) else { return false }
+    return app.launchDate.map { $0.timeIntervalSinceNow > -120 } ?? true
+  }
+
   // Count identifiers before dropping items whose frames are temporarily
   // unavailable. A hidden sibling still makes a repeated label ambiguous.
   func identify(_ rows: [(label: String, frame: CGRect?)]) -> [(index: Int, item: Item)] {
@@ -139,12 +146,14 @@ actor Discovery {
     let rows = try children.map(attributes)
     return process.identify(rows).map { Node(item: $0.item, element: children[$0.index]) }
   }
-  func scan(_ processes: [ProcessInfoItem], y: CGFloat, launching: Bool = false) -> [Item] {
+  // A fresh scan serves a bounded launch check or a request the user is waiting
+  // for. One late or empty reply must not hide the app from it for 30 seconds.
+  func scan(_ processes: [ProcessInfoItem], y: CGFloat, fresh: Bool = false) -> [Item] {
     guard !Task.isCancelled, AXIsProcessTrusted() else { return [] }
     backoff.expire()
     knownEmpty.expire()
     // Never skip a first encounter or a targeted scan. Hosted extras may lack a window.
-    let broad = !launching && processes.count > 12
+    let broad = !fresh && processes.count > 12
     var owners = Set<pid_t>()
     if broad, let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] {
       owners = Set(windows.compactMap { w -> pid_t? in
@@ -157,7 +166,7 @@ actor Discovery {
     var result = [Item]()
     // Startup can briefly block AX. The bounded launch checks must be able
     // to recover before the normal 30-second timeout expires.
-    for p in processes where launching || !backoff.skips(p) {
+    for p in processes where fresh || !backoff.skips(p) {
       if broad && !owners.isEmpty && !owners.contains(p.pid) && !p.bundle.hasPrefix("com.apple.")
         && knownEmpty.skips(p) { continue }
       if Task.isCancelled { return [] }
@@ -239,17 +248,46 @@ actor Discovery {
   }
   // An attached AXMenu can exist even when closed. Track newly visible popups
   // of this owner separately, without reading their contents or names.
-  func popups(_ pid: pid_t) -> Set<CGWindowID> {
-    let list =
-      CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-      as? [[String: Any]] ?? []
-    return Set(
+  func popups(_ pid: pid_t, under icon: CGRect, bands: [CGRect]) -> Set<CGWindowID> {
+    Self.popups(in: Self.windowsOnScreen(), pid: pid, under: icon.midX, bands: bands)
+  }
+  static func popups(
+    in list: [[String: Any]], pid: pid_t, under x: CGFloat, bands: [CGRect]
+  ) -> Set<CGWindowID> {
+    Set(
       list.compactMap { info -> CGWindowID? in
         guard info[kCGWindowOwnerPID as String] as? pid_t == pid,
           let layer = info[kCGWindowLayer as String] as? Int,
-          layer > CGWindowLevelForKey(.statusWindow),
           let box = info[kCGWindowBounds as String] as? NSDictionary,
-          let rect = CGRect(dictionaryRepresentation: box), rect.height > 12, rect.width > 12
+          let rect = CGRect(dictionaryRepresentation: box), rect.height > 12, rect.width > 12,
+          layer > CGWindowLevelForKey(.statusWindow)
+            || Interaction.hangs(rect, layer: layer, under: x, bands: bands)
+        else { return nil }
+        return info[kCGWindowNumber as String] as? CGWindowID
+      })
+  }
+  private static func windowsOnScreen() -> [[String: Any]] {
+    CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+      as? [[String: Any]] ?? []
+  }
+  func visibleWindows() -> Set<CGWindowID> {
+    Set(Self.windowsOnScreen().compactMap { $0[kCGWindowNumber as String] as? CGWindowID })
+  }
+  // The owner of an icon the user clicked directly is unknown. Compare every
+  // panel below that point with the windows that were there before.
+  func panels(under x: CGFloat, bands: [CGRect]) -> Set<CGWindowID> {
+    Self.panels(in: Self.windowsOnScreen(), under: x, bands: bands)
+  }
+  static func panels(
+    in list: [[String: Any]], under x: CGFloat, bands: [CGRect]
+  ) -> Set<CGWindowID> {
+    Set(
+      list.compactMap { info -> CGWindowID? in
+        guard info[kCGWindowOwnerPID as String] as? pid_t != getpid(),
+          let layer = info[kCGWindowLayer as String] as? Int,
+          let box = info[kCGWindowBounds as String] as? NSDictionary,
+          let rect = CGRect(dictionaryRepresentation: box),
+          Interaction.hangs(rect, layer: layer, under: x, bands: bands)
         else { return nil }
         return info[kCGWindowNumber as String] as? CGWindowID
       })

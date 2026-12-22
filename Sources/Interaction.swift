@@ -100,6 +100,25 @@ struct Interaction {
       && abs(frame.midY - window.midY) <= 6 && abs(frame.width - window.width) <= 18
       && abs(frame.height - window.height) <= 12
   }
+  // Folded icons sit left of the entry's display. On a display that is not the
+  // leftmost one, those positions belong to a neighbour and are not negative.
+  static func unfolded(_ icon: CGRect, on display: CGRect) -> Bool {
+    icon.minX >= display.minX && icon.maxX <= display.maxX
+  }
+  // A popover keeps the level of the status item it hangs from, and a panel may
+  // sit even lower. Up to that level, only the place below the icon tells an
+  // open interface apart from the status items and from ordinary windows.
+  static func hangs(_ box: CGRect, layer: Int, under x: CGFloat, bands: [CGRect]) -> Bool {
+    layer > CGWindowLevelForKey(.normalWindow) && layer <= CGWindowLevelForKey(.statusWindow)
+      && box.width >= 20 && box.height >= 20 && x >= box.minX - 40 && x <= box.maxX + 40
+      && bands.contains { band in
+        x >= band.minX && x < band.maxX && box.minY > band.midY && box.minY < band.maxY + 24
+      }
+  }
+  // A menu closes soon. A popover can stay open for hours, so look less often.
+  static func popupPoll(openFor elapsed: TimeInterval) -> TimeInterval {
+    elapsed < 10 ? 0.2 : (elapsed < 60 ? 1 : 2)
+  }
   static func visibleIcon(_ frame: CGRect, in band: CGRect) -> CGRect? {
     guard frame.width >= 6, frame.width <= 300, frame.height >= 8,
       frame.minX >= band.minX, frame.maxX <= band.maxX,

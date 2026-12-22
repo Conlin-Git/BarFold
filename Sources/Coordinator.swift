@@ -28,6 +28,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if state == .closed {
         if oldValue != .floating && !pendingApps.isEmpty { refreshMembership() }
         schedulePinRestore()
+        rememberPins()
       } else if state != .floating {
         stopMembership()
       }
@@ -46,6 +47,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   @Published var images = [String: NSImage]() {
     didSet {
       snapshotHashes = snapshotHashes.filter { images[$0.key] === oldValue[$0.key] }
+      staleImages = staleImages.filter { images[$0] != nil && images[$0] === oldValue[$0] }
       strip.images = images
     }
   }
@@ -75,14 +77,30 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   struct PendingApp {
     let process: ProcessInfoItem
     let pins: Set<String>
+    // Only an observed launch may move an icon back.
+    var restores = true
   }
   var pendingApps = [pid_t: PendingApp]()
   private var appObservation: NSKeyValueObservation?
   var pendingPins = [String: Item]()
   var pinJob: Task<Void, Never>?
   var restoringPin = false
+  // A look at every app behind the folded markers, and when the last one ended.
+  var lookJob: Task<Void, Never>?
+  var lookedAt: TimeInterval = 0, lookInterval: TimeInterval = 60
+  private var checkedLoginItems = false
+  // Icons seen in this run whose rows were cleared since.
+  var lastSeen = [Item](), pinsRemembered = false
+  // Snapshots from before an appearance change.
+  var staleImages = Set<String>(), outdatedTint = false
+  var renewJob: Task<Void, Never>?
+  var renewDelay = Duration.seconds(2), assumeIdle = false
+  private(set) var announced = Set<String>()
+  var presentHint: (Coordinator) -> (String) -> Void = Coordinator.showHint
   var menuOpen = false, layoutSession = false
   var monitorPopup = false, lastPopupCheck: TimeInterval = 0
+  var clickedX: CGFloat?, openSince: TimeInterval?
+  var windowsBefore: Task<Set<CGWindowID>, Never>?
   let menuProbe = Discovery()
   @Published private(set) var entryObstructed = false
   enum ToolbarAction { case preview, toggleAll }
@@ -105,6 +123,29 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var unlockDelay = Duration.milliseconds(800)
   private(set) var unlockJob: Task<Void, Never>?
   private(set) var foldAfterScan = false
+  // The markers stayed unreadable, for example while a dock reconnects. Keep the
+  // request to fold until they move again or the user decides otherwise.
+  private(set) var foldWhenSettled = false
+  // Entering full screen or resizing the Dock also reports new screen parameters.
+  // Unfolding to measure the bar is only needed if a display really changed.
+  struct DisplayShape: Equatable {
+    var id: CGDirectDisplayID
+    var frame: CGRect
+    var scale: CGFloat
+    var notch: CGFloat
+  }
+  static func currentDisplays() -> [DisplayShape] {
+    NSScreen.screens.map {
+      let id = $0.deviceDescription[.init("NSScreenNumber")] as? CGDirectDisplayID ?? 0
+      return DisplayShape(
+        id: id, frame: $0.frame, scale: $0.backingScaleFactor, notch: $0.safeAreaInsets.top)
+    }
+  }
+  var displayShapes = Coordinator.currentDisplays
+  private var knownDisplays = Coordinator.currentDisplays()
+  private var displaysChangedAt = ProcessInfo.processInfo.systemUptime
+  // The menu bar may still move for a moment after a real change or a wake.
+  var displaySettle: TimeInterval = 5
   var serial = 0
   let dragToken = UUID().uuidString + ":"
   var localMonitor: Any?, globalMonitor: Any?
@@ -125,7 +166,16 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   var menuBands: [CGRect] {
     NSMenu.menuBarVisible() ? NSScreen.screens.map(\.quartzBand) : []
   }
-  private let positionNote = "菜单栏入口不可见，已展开图标。请在系统设置中检查 BarFold 的显示位置。"
+  private let positionNote =
+    "菜单栏入口不可见，已展开图标。" + Coordinator.entryAdvice("请在系统设置中检查 BarFold 的显示位置。")
+  // System Settings has a switch for each menu bar app from macOS 26. Before
+  // that an entry is only missing because the menu bar has no room for it.
+  static func entryAdvice(
+    _ settings: String,
+    major: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+  ) -> String {
+    major >= 26 ? settings : "请退出部分菜单栏应用或减小图标间隙，为 BarFold 留出空间。"
+  }
 
   var shortcuts = ShortcutHub()
   @Published var selectedID: String?
@@ -364,7 +414,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       snapshotJob?.cancel()
     }
     if wasAX && !ax {
-      let managed = restoringPin || foldAfterScan || foldedBeforeSleep || (state != .expanded && state != .paused)
+      let managed = restoringPin || foldAfterScan || foldWhenSettled || foldedBeforeSleep
+        || (state != .expanded && state != .paused)
       stopMembership(clear: true)
       clear()
       // Preserve an explicit "展开全部" as well as an ongoing layout edit.
@@ -476,6 +527,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   func cancelJobs(fadeStrip: Bool = false) {
     serial += 1
     foldAfterScan = false
+    foldWhenSettled = false
     if !menuFeedback.isEmpty { menuFeedback = "" }
     verifyJob?.cancel()
     hoverJob?.cancel()
@@ -496,6 +548,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     outsideSince = nil
     visibleUntil = nil
     monitorPopup = false
+    clickedX = nil
+    openSince = nil
+    windowsBefore = nil
     lastPopupCheck = 0
     cachedAt = 0
     if state == .interacting { entry?.button?.toolTip = "BarFold" }
@@ -543,12 +598,15 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     layoutSession = state == .expanded
     if layoutSession {
       // A complete cached table can stay interactive while we verify the positions.
-      rescanSoon(background: entering && !items.isEmpty && layoutReady)
+      rescanSoon(background: entering && !items.isEmpty && layoutReady, fresh: true)
     }
   }
   func leaveLayout() {
     guard layoutSession else { return }
     layoutSession = false
+    for index in layout.rules.indices where layout.rules[index].isNew {
+      layout.rules[index].isNew = false
+    }
     if moving { closeWhenFinished = true } else if state == .expanded { collapse() }
   }
   func windowWillClose(_ notification: Notification) {
@@ -569,7 +627,9 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if tab == 2 { updatePermissions(checkLogin: false) }
     schedulePositionCheck()
   }
-  func refresh(thenClose: Bool = false, retries: Int = 2, background: Bool = false) {
+  func refresh(
+    thenClose: Bool = false, retries: Int = 2, background: Bool = false, fresh: Bool = false
+  ) {
     guard !screenLocked else { return }
     guard ax, supported, state == .expanded, !moving else {
       if thenClose { finishCollapse() }
@@ -578,7 +638,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     // Saved offsets can help display an entry, but cannot establish ownership
     // of a group while AppKit is still arranging the status windows.
     guard let markers = actualBounds() else {
-      retryLayoutScan(close: thenClose, retries: retries, background: background)
+      retryLayoutScan(close: thenClose, retries: retries, background: background, fresh: fresh)
       return
     }
     serial += 1
@@ -588,16 +648,18 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     if !background { busy = true }
     let processes = ProcessInfoItem.running()
     scanJob = Task {
-      var found = await discovery.scan(processes, y: markers.entry.midY)
+      var found = await discovery.scan(processes, y: markers.entry.midY, fresh: fresh)
       guard !screenLocked, !Task.isCancelled, serial == generation else { return }
       let scale = entry.button?.window?.backingScaleFactor ?? 2
       let isCapturing = capture
       // Stage row metadata and images together. Refresh the strip on collapse
       // without discarding cached pinned icons needed by the layout page.
       let cacheIDs = Layout.reusableIcons(previous: items, current: found)
-      var nextImages = images.filter { cacheIDs.contains($0.key) }
+      let capturing = isCapturing && !(thenClose && pendingReveal != nil)
+      let stale = capturing ? staleImages.intersection(cacheIDs) : []
+      var nextImages = images.filter { cacheIDs.contains($0.key) && !stale.contains($0.key) }
       var complete = !isCapturing
-      if isCapturing && !(thenClose && pendingReveal != nil) {
+      if capturing {
         let targets = thenClose
           ? found.filter { nextImages[$0.id] == nil || markers.zone($0.frame.midX) == .folded }
           : found
@@ -620,10 +682,19 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         await job.value
         guard !screenLocked, !Task.isCancelled, serial == generation else { return }
         complete = !job.isCancelled
+        if complete {
+          outdatedTint = false
+        } else {
+          for id in stale where nextImages[id] == nil { nextImages[id] = images[id] }
+        }
       }
       if busy { busy = false }
-      guard let now = actualBounds(), markers.matches(now) else {
-        retryLayoutScan(close: thenClose, retries: retries, background: background)
+      let now = actualBounds()
+      let settled = now.map(markers.matches) == true
+      // A pinned icon that keeps changing width moves the markers all the time.
+      // After the last retry fold with the saved groups, and don't relearn them.
+      guard settled || (thenClose && retries == 0 && now != nil && !layout.rules.isEmpty) else {
+        retryLayoutScan(close: thenClose, retries: retries, background: background, fresh: fresh)
         return
       }
       guard !entryObstructed else {
@@ -643,31 +714,65 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       if capture && !CGPreflightScreenCaptureAccess() { updatePermissions(checkLogin: false) }
       if !capture { nextImages.removeAll() }
       // An interrupted batch still has actionable rows and reusable icons.
-      layoutReady = complete && isCapturing == capture
-      expandedBounds = markers
+      layoutReady = settled && complete && isCapturing == capture
+      expandedBounds = settled ? markers : now
       var next = layout
-      next.register(found, bounds: markers, previous: items)
+      if settled {
+        next.register(found, bounds: markers, previous: items + lastSeen)
+        lastSeen = []
+        pinsRemembered = true
+        lookedAt = ProcessInfo.processInfo.systemUptime
+      }
       if items != found { items = found }
       if layout != next { layout = next }
       if images != nextImages { images = nextImages }
       save()
       let summary = "已识别 \(found.count) 个图标 · \(images.count) 个快照"
       if metrics != summary { metrics = summary }
+      if settled { announceNewIcons(ids) }
+      watchLoginItems(processes, found: found)
       if thenClose {
         finishCollapse()
         if !ordinary && state == .closed { prepareStrip(layout.strip(found)) }
       }
     }
   }
-  private func retryLayoutScan(close: Bool, retries: Int, background: Bool) {
+  // Login items start together. Apps that were already running at the first scan
+  // but had no icon yet get the same bounded checks as a new launch.
+  private func watchLoginItems(_ processes: [ProcessInfoItem], found: [Item]) {
+    guard !checkedLoginItems, !ordinary else { return }
+    checkedLoginItems = true
+    let owners = Set(found.map(\.pid))
+    for process in processes
+    where !owners.contains(process.pid) && pendingApps[process.pid] == nil && process.startedRecently {
+      pendingApps[process.pid] = PendingApp(
+        process: process, pins: layout.pinIDs(for: process.bundle), restores: false)
+    }
+  }
+  // Say once where a new icon went. Otherwise it looks like the app has none.
+  func announceNewIcons(_ ids: Set<String>) {
+    guard !screenLocked, !layoutSession else { return }
+    let fresh = layout.rules.filter {
+      $0.isNew && ids.contains($0.id) && !announced.contains($0.id)
+    }
+    guard let first = fresh.first else { return }
+    announced.formUnion(fresh.map(\.id))
+    let subject =
+      fresh.count == 1 ? "“\(first.name)”的新图标" : "“\(first.name)”等 \(fresh.count) 个新图标"
+    presentHint(self)(subject + "在始终隐藏区，可在“菜单栏布局”中调整。")
+  }
+  private func retryLayoutScan(close: Bool, retries: Int, background: Bool, fresh: Bool) {
     guard retries > 0 else {
       trace.notice("scan unstable, close=\(close)")
       pendingReveal = nil
       foldAfterScan = false
+      // Without saved groups a moving marker would trigger one full scan after another.
+      foldWhenSettled = close && !layout.rules.isEmpty
       message = "分隔标记位置不稳定，已保留分组。请检查菜单栏布局后重新识别。"
       return
     }
-    rescanSoon(close: close, forceScan: true, retries: retries - 1, background: background)
+    rescanSoon(
+      close: close, forceScan: true, retries: retries - 1, background: background, fresh: fresh)
   }
   func collapse(force: Bool = false) {
     guard supported, state != .paused, state != .closed, !moving else { return }
@@ -749,10 +854,12 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
           if persistent && state == .closed { reveal(hover: true) }
           return
         }
-        if attempt == 1, let expected = expandedBounds, state == .closed || !ordinary {
-          let target = state == .closed ? b : a
-          let edge = state == .closed ? expected.b : expected.a
-          target?.length = max(64, edge.maxX - (entry.button?.window?.screen?.frame.minX ?? 0) + 4)
+        // Shorten the marker that is wide now. It is B behind the strip as well.
+        if attempt == 1, let expected = expandedBounds, state == .closed || !ordinary,
+          let target = [b, a].compactMap({ $0 }).first(where: { $0.length > 16 })
+        {
+          let edge = target === b ? expected.b : expected.a
+          target.length = max(64, edge.maxX - (entry.button?.window?.screen?.frame.minX ?? 0) + 4)
         }
       }
       guard serial == ticket, !screenLocked else { return }
@@ -765,12 +872,14 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     expandedBounds = nil
     layoutReady = false
     images = [:]
+    let ids = Set(items.map(\.id))
+    lastSeen = items + lastSeen.filter { !ids.contains($0.id) }
     items = []
     strip.items = []
   }
   @objc func suspend(_ note: Notification? = nil) {
-    foldedBeforeSleep = foldedBeforeSleep || resumeAfterGrant || foldAfterScan || restoringPin
-      || (state != .expanded && state != .paused)
+    foldedBeforeSleep = foldedBeforeSleep || resumeAfterGrant || foldAfterScan || foldWhenSettled
+      || restoringPin || (state != .expanded && state != .paused)
     trace.notice("suspend \(note?.name.rawValue ?? "-", privacy: .public) locked=\(self.screenLocked) fold=\(self.foldedBeforeSleep)")
     if screenLocked {
       changedWhileLocked = true
@@ -784,7 +893,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     unlockJob?.cancel()
     unlockJob = nil
     if !screenLocked {
-      foldedBeforeLock = foldedBeforeSleep || resumeAfterGrant || foldAfterScan
+      foldedBeforeLock = foldedBeforeSleep || resumeAfterGrant || foldAfterScan || foldWhenSettled
         || (state != .expanded && state != .paused)
       changedWhileLocked = pending
     }
@@ -844,12 +953,19 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       NSMenu.menuBarVisible(), entry != nil else { return }
     verifyEntry()
   }
-  @objc private func themeChanged() {
+  @objc func themeChanged() {
     snapshotJob?.cancel()
-    images = [:]
-    guard !screenLocked else { return }
+    // Folded icons may not be capturable right now. Keep the old snapshots until
+    // new ones replace them, instead of showing app icons until the next scan.
+    staleImages.formUnion(images.keys)
+    outdatedTint = outdatedTint || !images.isEmpty
+    guard !screenLocked else {
+      changedWhileLocked = changedWhileLocked || outdatedTint
+      return
+    }
     if state == .floating { refreshStripImages(strip.items) }
     if layoutSession && !busy && !moving { rescanSoon(background: true) }
+    renewSnapshots()
   }
   @objc private func entryMoved() {
     guard !screenLocked, timer != nil else { return }
@@ -859,6 +975,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       guard !Task.isCancelled else { return }
       checkEntryPosition()
       if missedEntry && !screenLocked { verifyEntry() }
+      if foldWhenSettled && !screenLocked { rescanSoon(close: true) }
     }
   }
   func schedulePositionCheck() {
@@ -876,6 +993,11 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
   }
   @objc func screenChanged(_ note: Notification? = nil) {
     trace.notice("screen \(note?.name.rawValue ?? "-", privacy: .public) locked=\(self.screenLocked) state=\(String(describing: self.state), privacy: .public)")
+    let shapes = displayShapes()
+    let now = ProcessInfo.processInfo.systemUptime
+    let reported = note?.name == NSApplication.didChangeScreenParametersNotification
+    if !reported || shapes != knownDisplays { displaysChangedAt = now }
+    knownDisplays = shapes
     if screenLocked {
       changedWhileLocked = true
       return
@@ -884,13 +1006,22 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       foldedBeforeSleep = false
       return
     }
+    let unfinished = foldedBeforeSleep || resumeAfterGrant || foldAfterScan || foldWhenSettled
+      || restoringPin || busy
+    if reported && !unfinished && now - displaysChangedAt > displaySettle {
+      spaceChanged()
+      return
+    }
     // Wake and display notifications often arrive as a burst.
     // The first callback expands the markers temporarily to measure them.
     let closed =
-      foldedBeforeSleep || resumeAfterGrant || foldAfterScan || restoringPin || state == .closed || state == .floating
-      || state == .normal || state == .interacting
+      foldedBeforeSleep || resumeAfterGrant || foldAfterScan || foldWhenSettled || restoringPin
+      || state == .closed || state == .floating || state == .normal || state == .interacting
     foldedBeforeSleep = false
     clear()
+    // A scan right after a wake can catch icons in transit. Only a later scan may
+    // read a new position as a manual move.
+    if !ordinary || !closed { lastSeen = [] }
     rescanSoon(close: closed)
   }
   func performToolbarAction(_ action: ToolbarAction) {
@@ -951,7 +1082,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     updateSymbol()
   }
-  private func appListChanged(_ app: NSRunningApplication, quitting: Bool) {
+  func appListChanged(_ app: NSRunningApplication, quitting: Bool) {
     guard app != .current else { return }
     entryMoved()
     if quitting {
@@ -969,7 +1100,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     } else if state != .paused, ax, let process = ProcessInfoItem.process(app) {
       // A transient first observation must not authorize a future drag.
       let pins = layout.pinIDs(for: process.bundle)
-      if !ordinary || !pins.isEmpty {
+      if !ordinary || !pins.isEmpty || layout.isUnknown(process.bundle) {
         pendingApps[process.pid] = PendingApp(process: process, pins: pins)
       }
     }
@@ -984,7 +1115,8 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
   }
   func rescanSoon(
-    close: Bool = false, forceScan: Bool = false, retries: Int = 2, background: Bool = false
+    close: Bool = false, forceScan: Bool = false, retries: Int = 2, background: Bool = false,
+    fresh: Bool = false
   ) {
     guard supported, state == .expanded, !moving, !entryObstructed else { return }
     if aggregationPending {
@@ -993,6 +1125,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     }
     resumeAfterGrant = false
     foldAfterScan = close
+    foldWhenSettled = false
     rescanJob?.cancel()
     if !close && ax && !background { busy = true }
     rescanJob = Task {
@@ -1024,8 +1157,10 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
       guard bounds() != nil else {
         trace.notice("scan found no markers, close=\(close)")
         foldAfterScan = false
+        foldWhenSettled = close
         pendingReveal = nil
-        message = "未检测到分隔标记，请在系统设置 → 菜单栏中允许显示 BarFold。"
+        message =
+          "未检测到分隔标记，" + Self.entryAdvice("请在系统设置 → 菜单栏中允许显示 BarFold。")
         return
       }
       if !message.isEmpty { message = "" }
@@ -1033,7 +1168,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
         finishCollapse()
         return
       }
-      refresh(thenClose: close, retries: retries, background: background)
+      refresh(thenClose: close, retries: retries, background: background, fresh: fresh)
     }
   }
   func show(_ tab: Int) {
@@ -1179,7 +1314,7 @@ final class Coordinator: NSObject, ObservableObject, NSApplicationDelegate, NSWi
     let request = pendingReveal
     expand()
     pendingReveal = request
-    rescanSoon(close: close, forceScan: true)
+    rescanSoon(close: close, forceScan: true, fresh: true)
   }
   @objc private func pinMenu() {
     setPinned(!persistent)

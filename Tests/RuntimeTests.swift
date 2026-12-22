@@ -6,6 +6,7 @@ import SwiftUI
 // status items or global shortcuts are installed. No screen capture is used.
 @main @MainActor struct RuntimeTests {
   static func main() async throws {
+    if CommandLine.arguments.contains("--fixture") { Fixture.run() }
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.prohibited)
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -16,6 +17,7 @@ import SwiftUI
     modeAndAccess()
     modeButtons()
     await StripTests.run()
+    try await StateTests.run(root)
     await settings(rounds: CommandLine.arguments.contains("--stress") ? 50 : 4)
     try await updates(root)
   }

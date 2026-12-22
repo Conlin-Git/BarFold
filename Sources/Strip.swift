@@ -34,9 +34,11 @@ extension Layout {
       return frame.maxX <= after.a.minX + 1 || frame.minX >= after.b.maxX - 1
         || (frame.minX >= after.a.maxX - 1 && frame.maxX <= after.b.minX + 1)
     }
+    let established = !rules.isEmpty
     for item in confirmed {
       let zone = Interaction.collapsedZone(item.frame, left: after.a, screenMinX: after.screenMinX)
-      let rule = Rule(id: item.id, name: item.name, zone: zone)
+      var rule = Rule(id: item.id, name: item.name, zone: zone)
+      rule.isNew = established && zone == .hidden && item.canRestorePin
       if let i = rules.firstIndex(where: { $0.id == item.id }) {
         rules[i].observe(item, in: zone, preservePin: knownPins?.contains(item.id) ?? true)
       } else {
@@ -171,6 +173,7 @@ extension Coordinator {
       showStrip(layout.strip(items), hover: hover)
     } else {
       cancelJobs()
+      windowsBefore = Task { [menuProbe] in await menuProbe.visibleWindows() }
       state = .normal
       updateSymbol()
       // Unfold only the section between A and B, including in ordinary mode.
@@ -193,6 +196,7 @@ extension Coordinator {
     state = .floating
     p.presentStrip(hover: hover)
     refreshStripImages(hidden)
+    findLateIcons()
   }
   func prepareStrip(_ hidden: [Item]) {
     if strip.items != hidden { strip.items = hidden }
@@ -257,6 +261,8 @@ extension Coordinator {
     membershipJob = nil
     pinJob?.cancel()
     pinJob = nil
+    lookJob?.cancel()
+    lookJob = nil
     if clear {
       pendingApps.removeAll()
       pendingPins.removeAll()
@@ -277,7 +283,7 @@ extension Coordinator {
           state == .closed || state == .floating else { return }
         guard let before = collapsedMarkers() else { continue }
         let fresh = await discovery.scan(
-          pendingApps.values.map(\.process), y: before.entry.midY, launching: true)
+          pendingApps.values.map(\.process), y: before.entry.midY, fresh: true)
         guard !Task.isCancelled, !screenLocked, ax, state == .closed || state == .floating else { return }
         guard AXIsProcessTrusted() else {
           updatePermissions(checkLogin: false)
@@ -304,7 +310,7 @@ extension Coordinator {
           save()
         }
         for item in confirmed {
-          if knownPins.contains(item.id),
+          if knownPins.contains(item.id), pendingApps[item.pid]?.restores == true,
             layout.rules.contains(where: { $0.id == item.id && $0.displacedTo != nil }) {
             pendingPins[item.id] = item
           } else {
@@ -313,11 +319,68 @@ extension Coordinator {
         }
         for pid in Set(confirmed.map(\.pid)) where !sampled.insert(pid).inserted {
           pendingApps[pid] = nil
+          announceNewIcons(Set(confirmed.filter { $0.pid == pid }.map(\.id)))
         }
         refreshVisibleStrip()
         schedulePinRestore()
       }
       if !Task.isCancelled { self?.pendingApps.removeAll() }
+    }
+  }
+  // Read every app behind the folded markers. Nothing moves on screen.
+  private func lookBehindFold() async -> (items: [Item], markers: Boundaries)? {
+    guard ax, !screenLocked, let before = collapsedMarkers() else { return nil }
+    let found = await discovery.scan(ProcessInfoItem.running(), y: before.entry.midY)
+    guard !Task.isCancelled, !screenLocked, ax, AXIsProcessTrusted(),
+      state == .closed || state == .floating, let after = collapsedMarkers(), before.matches(after)
+    else { return nil }
+    let live = Set(ProcessInfoItem.targets(found).map(\.pid))
+    return (found.filter { live.contains($0.pid) }, after)
+  }
+  // An app can publish its icon long after it started, for example from its own
+  // settings. Look once when the strip opens, at most once a minute. This never
+  // reclassifies a known icon and never requests a drag.
+  func findLateIcons() {
+    guard lookJob == nil, expandedBounds != nil,
+      ProcessInfo.processInfo.systemUptime - lookedAt > lookInterval else { return }
+    lookJob = Task { [weak self] in
+      let result = await self?.lookBehindFold()
+      guard let self, !Task.isCancelled else { return }
+      lookJob = nil
+      guard let result else { return }
+      lookedAt = ProcessInfo.processInfo.systemUptime
+      // A fold during an unstable scan can leave an icon without a saved group.
+      let known = Set(items.map(\.id)).intersection(layout.rules.map(\.id))
+      var next = layout
+      let confirmed = next.registerCollapsed(
+        result.items.filter { !known.contains($0.id) && pendingApps[$0.pid] == nil },
+        before: result.markers, after: result.markers)
+      guard !confirmed.isEmpty else { return }
+      let ids = Set(confirmed.map(\.id))
+      items = items.filter { !ids.contains($0.id) } + confirmed
+      layout = next
+      save()
+      announceNewIcons(ids)
+      refreshVisibleStrip()
+    }
+  }
+  // Ordinary mode folds without a scan. Remember once which running apps really
+  // were pinned, so moving one by hand is not mistaken for a relaunch later.
+  func rememberPins() {
+    guard ordinary, ax, !pinsRemembered, lookJob == nil,
+      layout.rules.contains(where: { $0.zone == .pinned }) else { return }
+    lookJob = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(700))
+      guard !Task.isCancelled else { return }
+      let result = await self?.lookBehindFold()
+      guard let self, !Task.isCancelled else { return }
+      lookJob = nil
+      guard let result, !pinsRemembered else { return }
+      pinsRemembered = true
+      lastSeen += result.items.filter {
+        Interaction.collapsedZone(
+          $0.frame, left: result.markers.a, screenMinX: result.markers.screenMinX) == .pinned
+      }
     }
   }
   func refreshVisibleStrip() {
@@ -406,12 +469,19 @@ extension Coordinator {
           return
         }
         let changed = self?.applyStripImages(values, from: fresh, scale: scale) == true
+        self?.dropStaleImages(fresh, renewed: Set(values.keys))
         let active = self?.stripHover == true || self?.persistent != true
         unchanged = changed || active ? 0 : unchanged + 1
         let delay = Interaction.refreshDelay(unchanged: unchanged, hovering: active,
           lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         try? await Task.sleep(for: .seconds(delay))
       }
+    }
+  }
+  // An icon that cannot be captured while folded must not keep the old tint.
+  func dropStaleImages(_ fresh: [Item], renewed: Set<String>) {
+    for item in fresh where staleImages.remove(item.id) != nil && !renewed.contains(item.id) {
+      images[item.id] = nil
     }
   }
   @discardableResult
@@ -467,15 +537,16 @@ extension Coordinator {
     let ticket = serial
     actionJob = Task { [weak self, discovery] in
       var resolved: Item?
+      let display = (self?.entry?.button?.window?.screen ?? NSScreen.screens.first)?.frame ?? .zero
       for ms in [45, 65, 110, 160, 220] {
         try? await Task.sleep(for: .milliseconds(ms))
         guard self?.serial == ticket, !Task.isCancelled else { return }
         let found = await discovery.scan(
           ProcessInfoItem.targets([item]),
-          y: item.frame.midY)
+          y: item.frame.midY, fresh: true)
         guard self?.serial == ticket, !Task.isCancelled else { return }
         resolved = found.first(where: { $0.id == item.id && $0.unique })
-        if let current = resolved, current.frame.minX >= 0 { break }
+        if let current = resolved, Interaction.unfolded(current.frame, on: display) { break }
       }
       guard let current = resolved else {
         if self?.items.contains(item) != true {
@@ -486,7 +557,8 @@ extension Coordinator {
         return
       }
       // This is an AX action on a resolved element, never a coordinate click.
-      let initial = await discovery.popups(current.pid)
+      let bands = self?.menuBands ?? []
+      let initial = await discovery.popups(current.pid, under: current.frame, bands: bands)
       guard self?.serial == ticket, !Task.isCancelled else { return }
       guard let owner = NSRunningApplication(processIdentifier: current.pid), !owner.isTerminated,
         owner.bundleIdentifier == current.bundle, self?.items.contains(item) == true
@@ -534,19 +606,23 @@ extension Coordinator {
       guard self?.shouldMonitorActivation(ticket) == true else { return }
       var observed = MenuLifetime()
       var tick = 0
+      var openSince: TimeInterval?
       while !Task.isCancelled {
         tick += 1
-        try? await Task.sleep(for: .milliseconds(200))
+        let openFor = openSince.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+        try? await Task.sleep(for: .seconds(Interaction.popupPoll(openFor: openFor)))
         guard self?.shouldMonitorActivation(ticket) == true else { return }
         if owner.isTerminated {
           self?.collapse()
           return
         }
-        let popup = !(await discovery.popups(current.pid)).subtracting(initial).isEmpty
+        let popup = !(await discovery.popups(current.pid, under: current.frame, bands: bands))
+          .subtracting(initial).isEmpty
         let selected = popup || observed.sawPopup ? nil : await discovery.selected(current)
         guard let self, shouldMonitorActivation(ticket) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let phase = observed.update(popup: popup, selected: selected, now: now, delay: timeout)
+        openSince = phase == .open ? openSince ?? now : nil
         switch phase {
         case .waiting: break
         case .open:
@@ -570,17 +646,23 @@ extension Coordinator {
         // interrupting a visible popup or repeating the original press.
         self?.menuFeedback = "未检测到菜单，\(Int(delay)) 秒后收起"
         var quietSince = ProcessInfo.processInfo.systemUptime
+        openSince = nil
         while !Task.isCancelled && self?.serial == ticket {
-          try? await Task.sleep(for: .milliseconds(350))
+          let openFor = openSince.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+          try? await Task.sleep(for: .seconds(max(0.35, Interaction.popupPoll(openFor: openFor))))
           guard self?.shouldMonitorActivation(ticket) == true else { return }
           if owner.isTerminated {
             self?.collapse()
             return
           }
           let now = ProcessInfo.processInfo.systemUptime
+          // A slow app can present its panel after the first two seconds.
+          let popup = !(await discovery.popups(current.pid, under: current.frame, bands: bands))
+            .subtracting(initial).isEmpty
           let idle = await self?.menuInteractionIdle()
           guard let self, shouldMonitorActivation(ticket) else { return }
-          if idle != true {
+          openSince = popup ? openSince ?? now : nil
+          if popup || idle != true {
             quietSince = now
           } else if now - quietSince >= timeout {
             collapse()
@@ -596,6 +678,13 @@ extension Coordinator {
     guard !menuOpen, NSEvent.pressedMouseButtons == 0 else { return false }
     if await menuProbe.trackingMenu(near: menuBands) { return false }
     return !menuOpen && NSEvent.pressedMouseButtons == 0
+  }
+  // Ordinary mode only knows where the user clicked. Menus are above the status
+  // items, while a popover or panel shares their level.
+  func nativeInterfaceOpen() async -> Bool {
+    if await menuProbe.trackingMenu(near: menuBands) { return true }
+    guard let clickedX, let before = await windowsBefore?.value else { return false }
+    return !(await menuProbe.panels(under: clickedX, bands: menuBands)).subtracting(before).isEmpty
   }
   func shouldMonitorActivation(_ ticket: Int) -> Bool {
     guard !screenLocked, serial == ticket, !Task.isCancelled, state == .interacting,
@@ -694,9 +783,14 @@ extension Coordinator {
       guard popupJob == nil, now - lastPopupCheck >= 0.22 else { return }
       lastPopupCheck = now
       popupJob = Task {
-        let open = await menuProbe.trackingMenu(near: menuBands)
+        let open = await nativeInterfaceOpen()
         guard !Task.isCancelled else { return }
         popupJob = nil
+        openSince = open ? openSince ?? now : nil
+        if let openSince {
+          timer?.fireDate = Date(
+            timeIntervalSinceNow: Interaction.popupPoll(openFor: now - openSince))
+        }
         if !open && outsideSince == since && !menuOpen && !moving
           && NSEvent.pressedMouseButtons == 0 && menuScreen(NSEvent.mouseLocation) == nil
         {

@@ -83,6 +83,30 @@ import Foundation
     precondition(Layout.reusableIcons(previous: [recycled], current: [app]).isEmpty)
     print("PASS · 独立窗口优先，拒绝同位歧义窗口、相邻窗口和已换归属的缓存")
 
+    // Real window layers of a menu, an NSPopover under a status item and a panel.
+    let bands = [CGRect(x: 0, y: 0, width: 900, height: 30), CGRect(x: 900, y: 0, width: 900, height: 24)]
+    func window(_ id: Int, _ layer: Int, _ box: CGRect, pid: pid_t = 10) -> [String: Any] {
+      [
+        kCGWindowNumber as String: CGWindowID(id), kCGWindowOwnerPID as String: pid,
+        kCGWindowLayer as String: layer,
+        kCGWindowBounds as String: box.dictionaryRepresentation as NSDictionary,
+      ]
+    }
+    let popover = CGRect(x: 40, y: 27, width: 200, height: 160)
+    let windows = [
+      window(1, 101, CGRect(x: 500, y: 300, width: 90, height: 90)), window(2, 25, popover),
+      window(3, 3, popover), window(4, 25, frame), window(5, 25, CGRect(x: 80, y: 0, width: 24, height: 38)),
+      window(6, 0, popover), window(7, 25, popover.offsetBy(dx: 0, dy: 60)),
+      window(8, 3, popover.offsetBy(dx: 300, dy: 0)), window(9, 25, popover, pid: 11),
+    ]
+    precondition(Discovery.popups(in: windows, pid: 10, under: frame.midX, bands: bands) == [1, 2, 3])
+    precondition(Discovery.popups(in: windows, pid: 10, under: frame.midX, bands: []) == [1])
+    precondition(Discovery.panels(in: windows, under: frame.midX, bands: bands) == [2, 3, 9])
+    precondition(Discovery.panels(in: windows, under: 1000, bands: bands).isEmpty)
+    let polls = [0, 9.9, 10, 60, 7200].map { Interaction.popupPoll(openFor: $0) }
+    precondition(polls == [0.2, 0.2, 1, 2, 2])
+    print("PASS · 识别与状态项同层的弹出面板，排除状态项、普通窗口和远处窗口，久开后降低检查频率")
+
     let system = "com.apple.systemuiserver"
     for name in ["Siri", "com.apple.menuextra.siri"] {
       let siri = extra(system, name)

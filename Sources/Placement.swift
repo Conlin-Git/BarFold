@@ -42,7 +42,7 @@ extension Coordinator {
     return CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any) >= 1.5
   }
   private var inputIdle: Bool {
-    physicalInputIdle && NSEvent.pressedMouseButtons == 0
+    assumeIdle || physicalInputIdle && NSEvent.pressedMouseButtons == 0
       && NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
       && menuScreen(NSEvent.mouseLocation) == nil
   }
@@ -77,6 +77,25 @@ extension Coordinator {
       }
     }
   }
+  // On macOS 26 Control Center draws most icons, and folded ones cannot be
+  // captured. Unfold once in an idle moment within a minute after the change.
+  // Earlier systems renew the snapshots behind the strip.
+  func renewSnapshots() {
+    guard #available(macOS 26, *), !ordinary, capture, outdatedTint else { return }
+    renewJob?.cancel()
+    renewJob = Task { [weak self] in
+      for _ in 0..<30 {
+        guard let wait = self?.renewDelay else { return }
+        try? await Task.sleep(for: wait)
+        guard let self, !Task.isCancelled, outdatedTint, !ordinary, capture else { return }
+        guard canRestore, inputIdle, await menuInteractionIdle(), !Task.isCancelled,
+          canRestore, inputIdle, collapsedMarkers() != nil else { continue }
+        expand()
+        rescanSoon(close: true)
+        return
+      }
+    }
+  }
   private func beginPinRestore(_ candidate: Item) {
     expand()
     restoringPin = true
@@ -87,7 +106,8 @@ extension Coordinator {
       try? await Task.sleep(for: .milliseconds(200))
       guard !Task.isCancelled, ticket == serial, inputIdle, ownsPin(candidate),
         let before = actualBounds() else { return }
-      let found = await discovery.scan(ProcessInfoItem.targets([candidate]), y: before.entry.midY)
+      let found = await discovery.scan(
+        ProcessInfoItem.targets([candidate]), y: before.entry.midY, fresh: true)
       guard !Task.isCancelled, ticket == serial, inputIdle, ownsPin(candidate),
         let after = actualBounds(), before.matches(after),
         let item = found.first(where: { $0.id == candidate.id && $0.pid == candidate.pid }),
@@ -187,7 +207,7 @@ extension Coordinator {
       try? await Task.sleep(for: .milliseconds(automatic ? 65 : 380))
       guard token == serial, !Task.isCancelled else { return }
       let targets = [item] + (neighbor.map { [$0] } ?? [])
-      let latest = await discovery.scan(ProcessInfoItem.targets(targets), y: from.y)
+      let latest = await discovery.scan(ProcessInfoItem.targets(targets), y: from.y, fresh: true)
       guard token == serial, !Task.isCancelled else { return }
       if let neighbor {
         guard latest.contains(neighbor), await discovery.hitTest(neighbor) else {
@@ -266,7 +286,8 @@ extension Coordinator {
       // Only publish a scan bracketed by stable, live marker positions.
       let startBounds = actualBounds()
       let result = await discovery.scan(
-        automatic ? ProcessInfoItem.targets([item]) : ProcessInfoItem.running(), y: from.y)
+        automatic ? ProcessInfoItem.targets([item]) : ProcessInfoItem.running(), y: from.y,
+        fresh: true)
       guard token == serial, !Task.isCancelled else { return }
       guard !entryObstructed, AXIsProcessTrusted(), let startBounds,
         let after = actualBounds(), startBounds.matches(after),

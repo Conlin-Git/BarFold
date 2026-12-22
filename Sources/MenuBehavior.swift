@@ -244,9 +244,14 @@ extension Coordinator {
     let down = event.type == .leftMouseDown || event.type == .rightMouseDown
     if down { cancelQueuedEntry() }
     if state == .normal && down {
-      monitorPopup = menuScreen(mouse) != nil
+      // A click inside an open panel must not end the watch on that panel.
+      if menuScreen(mouse) != nil {
+        monitorPopup = true
+        clickedX = mouse.x
+      }
       outsideSince = nil
       lastPopupCheck = 0
+      timer?.fireDate = Date(timeIntervalSinceNow: Interaction.pointerPoll)
     }
     // The eye toggles on release. Don't dismiss on its mouse-down or the
     // same click would immediately reopen the preview.
